@@ -2517,9 +2517,19 @@
     ensureDubPrefetchForCurrentBlock();
   }
 
+  function removeStaleElements(selector, keep) {
+    for (const element of document.querySelectorAll?.(selector) || []) {
+      if (element === keep) continue;
+      if (typeof element.remove === "function") element.remove();
+      else element.parentElement?.removeChild?.(element);
+    }
+  }
+
   function ensureAlertMounted(player) {
+    removeStaleElements("#yt-lang-loop-alert", alertBanner?.root);
+    const alertParent = isMobileLayout() ? document.documentElement : player;
     if (alertBanner?.root.isConnected) {
-      if (alertBanner.root.parentElement !== player) player.appendChild(alertBanner.root);
+      if (alertBanner.root.parentElement !== alertParent) alertParent.appendChild(alertBanner.root);
       return;
     }
     const root = document.createElement("div");
@@ -2527,6 +2537,9 @@
     root.hidden = true;
     root.setAttribute("role", "status");
     root.setAttribute("aria-live", "polite");
+    for (const type of ["pointerdown", "mousedown", "touchstart", "touchend", "click"]) {
+      root.addEventListener(type, event => event.stopPropagation());
+    }
     const text = document.createElement("span");
     text.className = "ytll-alert-text";
     const retry = document.createElement("button");
@@ -2549,7 +2562,7 @@
     root.appendChild(text);
     root.appendChild(retry);
     root.appendChild(dismiss);
-    player.appendChild(root);
+    alertParent.appendChild(root);
     alertBanner = { root, text, retry, action: "" };
   }
 
@@ -2640,6 +2653,8 @@
     const player = document.getElementById("movie_player");
     if (!player) return;
 
+    removeStaleElements("#yt-lang-loop-hud", hud.root);
+    removeStaleElements("#yt-lang-loop-subtitle", hud.root?.isConnected ? hud.subtitleOverlay : null);
     ensureAlertMounted(player);
     const mobileLayout = isMobileLayout();
     const hudParent = mobileLayout ? document.documentElement : player;

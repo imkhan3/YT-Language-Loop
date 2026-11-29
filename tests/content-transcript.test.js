@@ -27,14 +27,41 @@ class PlayerElement {
     };
   }
   appendChild(child) {
+    if (child.parentElement) child.parentElement.removeChild(child);
     child.parentElement = this;
-    child.isConnected = true;
+    child.setConnected(this.isConnected);
     this.children.push(child);
+  }
+  removeChild(child) {
+    const index = this.children.indexOf(child);
+    if (index >= 0) this.children.splice(index, 1);
+    child.parentElement = null;
+    child.setConnected(false);
+  }
+  remove() { this.parentElement?.removeChild(this); }
+  setConnected(connected) {
+    this.isConnected = connected;
+    for (const child of this.children) child.setConnected(connected);
   }
   addEventListener(type, fn) { this.listeners[type] = fn; }
   setAttribute(name, value) { this[name] = value; }
   dispatch(type, props = {}) {
     return this.listeners[type]?.({ stopPropagation() {}, preventDefault() {}, ...props });
+  }
+  dispatchBubbling(type) {
+    const event = {
+      stopped: false,
+      stopPropagation() { this.stopped = true; },
+      preventDefault() {}
+    };
+    let node = this;
+    let result;
+    while (node && !event.stopped) {
+      const currentResult = node.listeners[type]?.(event);
+      if (currentResult !== undefined) result = currentResult;
+      node = node.parentElement;
+    }
+    return result;
   }
   getBoundingClientRect() { return { height: 400 }; }
 }
@@ -97,6 +124,8 @@ function createHarness(options = {}) {
   if (options.pointer) window.PointerEvent = class {};
   const player = options.player ? new PlayerElement() : null;
   const documentElement = new PlayerElement();
+  documentElement.isConnected = true;
+  if (player) player.isConnected = true;
   const document = {
     readyState: "loading",
     head: { appendChild() {} },
@@ -104,7 +133,18 @@ function createHarness(options = {}) {
     createElement() { return options.player ? new PlayerElement() : {}; },
     addEventListener() {},
     getElementById(id) { return id === "movie_player" ? player : null; },
-    querySelector() { return video; }
+    querySelector() { return video; },
+    querySelectorAll(selector) {
+      const found = [];
+      const visit = element => {
+        if (!element) return;
+        if (`#${element.id}` === selector) found.push(element);
+        element.children.forEach(visit);
+      };
+      visit(documentElement);
+      visit(player);
+      return found;
+    }
   };
   const browser = {
     runtime: {
@@ -213,6 +253,8 @@ function createHarness(options = {}) {
     window,
     player,
     documentElement,
+    createElement() { return new PlayerElement(); },
+    queryAll(selector) { return document.querySelectorAll(selector); },
     setMobile(value) { mobile = value; },
     capture(payload) {
       return windowMessageListener({ source: window, data: {
@@ -647,7 +689,7 @@ test("failed translation is not repeatedly queued and retry restores mobile feed
   const transcript = await h.message({ type: "YTLL_GET_TRANSCRIPT" });
   assert.equal(transcript.translationError, "Gemini HTTP 503");
   assert.equal((await h.message({ type: "YTLL_GET_VIDEO_STATUS" })).translationError, "Gemini HTTP 503");
-  const alert = h.player.children.find(child => child.id === "yt-lang-loop-alert");
+  const alert = h.documentElement.children.find(child => child.id === "yt-lang-loop-alert");
   const hud = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
   assert.equal(alert.hidden, false);
   assert.equal(alert.children[0].textContent, "Gemini HTTP 503");
@@ -669,6 +711,97 @@ test("failed translation is not repeatedly queued and retry restores mobile feed
   assert.equal(hud.children[0].textContent, "Loop");
   assert.equal(alert.hidden, false);
   assert.equal(alert.children[0].textContent, updated.translationNotice);
+});
+
+test("mobile alert stops bubbling and its retry and dismiss buttons remain functional", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  let requests = 0;
+  h.setTranslate(async () => ++requests === 1
+    ? { ok: false, reason: "Gemini unavailable" }
+    : { ok: true, translations: { 0: "translated" } });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "" }]);
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  const alert = h.documentElement.children.find(child => child.id === "yt-lang-loop-alert");
+  assert.ok(alert);
+  let bubbled = 0;
+  for (const type of ["pointerdown", "mousedown", "touchstart", "touchend", "click"]) {
+    h.documentElement.addEventListener(type, () => { bubbled++; });
+    h.player.addEventListener(type, () => { bubbled++; });
+    alert.children[0].dispatchBubbling(type);
+    if (type !== "click") alert.children[1].dispatchBubbling(type);
+  }
+  assert.equal(bubbled, 0);
+  alert.children[1].dispatchBubbling("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 2);
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).translationError, "");
+  h.hooks.showDubFeedback("Audio unavailable", true);
+  assert.equal(alert.hidden, false);
+  alert.children[2].dispatchBubbling("click");
+  assert.equal(alert.hidden, true);
+  assert.equal(bubbled, 0);
+});
+
+test("desktop alerts stop player events while dismiss remains clickable", () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.showDubFeedback("Audio unavailable", true);
+  const alert = h.player.children.find(child => child.id === "yt-lang-loop-alert");
+  let bubbled = 0;
+  for (const type of ["pointerdown", "mousedown", "touchstart", "touchend", "click"]) {
+    h.player.addEventListener(type, () => { bubbled++; });
+    alert.children[0].dispatchBubbling(type);
+  }
+  alert.children[2].dispatchBubbling("click");
+  assert.equal(alert.hidden, true);
+  assert.equal(bubbled, 0);
+});
+
+test("mounting removes stale elements and replaces an orphaned subtitle when the HUD is detached", () => {
+  const h = createHarness({ player: true });
+  const addStale = (parent, id, fallback = false) => {
+    const element = h.createElement();
+    element.id = id;
+    if (fallback) element.remove = undefined;
+    parent.appendChild(element);
+    return element;
+  };
+  const staleHud = addStale(h.documentElement, "yt-lang-loop-hud");
+  const staleAlert = addStale(h.player, "yt-lang-loop-alert", true);
+  const staleSubtitle = addStale(h.player, "yt-lang-loop-subtitle");
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  assert.equal(staleHud.isConnected, false);
+  assert.equal(staleAlert.isConnected, false);
+  assert.equal(staleSubtitle.isConnected, false);
+  const hud = h.queryAll("#yt-lang-loop-hud")[0];
+  const alert = h.queryAll("#yt-lang-loop-alert")[0];
+  const subtitle = h.queryAll("#yt-lang-loop-subtitle")[0];
+  for (const id of ["yt-lang-loop-hud", "yt-lang-loop-alert", "yt-lang-loop-subtitle"]) {
+    assert.equal(h.queryAll(`#${id}`).length, 1);
+    addStale(h.documentElement, id);
+  }
+  h.hooks.ensureHudMounted();
+  assert.deepEqual(h.queryAll("#yt-lang-loop-hud"), [hud]);
+  assert.deepEqual(h.queryAll("#yt-lang-loop-alert"), [alert]);
+  assert.deepEqual(h.queryAll("#yt-lang-loop-subtitle"), [subtitle]);
+
+  h.setMobile(true);
+  h.hooks.ensureHudMounted();
+  assert.equal(alert.parentElement, h.documentElement);
+  assert.equal(hud.parentElement, h.documentElement);
+  h.setMobile(false);
+  h.hooks.ensureHudMounted();
+  assert.equal(alert.parentElement, h.player);
+  assert.equal(hud.parentElement, h.player);
+
+  hud.remove();
+  h.hooks.ensureHudMounted();
+  assert.equal(subtitle.isConnected, false);
+  for (const id of ["yt-lang-loop-hud", "yt-lang-loop-alert", "yt-lang-loop-subtitle"]) {
+    assert.equal(h.queryAll(`#${id}`).length, 1);
+  }
 });
 
 test("incomplete responses stay failed until Gemini settings change and stale failures are ignored", async () => {
