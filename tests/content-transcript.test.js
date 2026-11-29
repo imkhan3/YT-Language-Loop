@@ -85,10 +85,12 @@ function createHarness(options = {}) {
   let stored = {};
   let seekListener;
   let currentTime = 0;
+  const audios = [];
   const video = {
     dataset: {},
     paused: true,
     muted: false,
+    volume: 1,
     addEventListener(type, listener) {
       if (type === "seeked") seekListener = listener;
     },
@@ -175,8 +177,29 @@ function createHarness(options = {}) {
   };
   const context = {
     Audio: class {
-      pause() {}
-      addEventListener() {}
+      constructor() {
+        this.listeners = new Map();
+        this.paused = true;
+        this.src = "";
+        this.currentSrc = "";
+        this.currentTime = 0;
+        this.duration = 1;
+        this.readyState = 0;
+        audios.push(this);
+      }
+      pause() { this.paused = true; }
+      play() { this.paused = false; return Promise.resolve(); }
+      load() {
+        this.currentSrc = this.src;
+        this.readyState = 1;
+        for (const listener of this.listeners.get("loadedmetadata") || []) listener();
+      }
+      addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(listener);
+      }
+      removeEventListener(type, listener) { this.listeners.get(type)?.delete(listener); }
+      removeAttribute(name) { if (name === "src") this.src = ""; }
     },
     URL,
     browser,
@@ -210,6 +233,17 @@ function createHarness(options = {}) {
         },
         setTranslationKey(key) { ttsSettings.geminiApiKey = key; },
         setDubEnabled() { ttsSettings.dubMode = "force"; ttsSettings.azureKey = "key"; },
+        prepareDub() {
+          settings.enabled = true;
+          settings.playbacks[0] = { audio: "target", subtitles: "target", speed: 1 };
+          ttsSettings.dubMode = "force";
+          ttsSettings.azureKey = "key";
+        },
+        addDubAudio(index) {
+          const cue = cues[index];
+          dubAudioUrls.set(makeDubCueKey(cue, index, cueTargetText(cue)), "blob:cue" + index);
+        },
+        syncDubPlayback,
         setEnabled(enabled) { settings.enabled = enabled; },
         allowCache() { videoCacheSuppressed = false; },
         fetchCaptions(maxAttempts) {
@@ -249,6 +283,7 @@ function createHarness(options = {}) {
     pageRequests,
     runtimeMessages,
     storageWrites,
+    audios,
     video,
     window,
     player,
@@ -864,6 +899,64 @@ test("dub errors are published persistently and cleared when credentials change"
   assert.equal(alert.children[0].textContent, "AI Dub: Audio unavailable");
   h.changeTts({ azureKey: "new-key" });
   assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).dubError, "");
+});
+
+test("mobile Loop tap unlocks the blocked cue and clears the error banner", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "translated" }]);
+  h.hooks.prepareDub();
+  h.hooks.addDubAudio(0);
+  h.video.paused = false;
+  h.video.currentTime = 0.1;
+  const audio = h.audios[0];
+  const play = audio.play.bind(audio);
+  let attempts = 0;
+  audio.play = () => {
+    if (++attempts === 1) {
+      const error = new Error("Autoplay blocked");
+      error.name = "NotAllowedError";
+      return Promise.reject(error);
+    }
+    return play();
+  };
+  h.hooks.syncDubPlayback(h.video);
+  await new Promise(resolve => setImmediate(resolve));
+  const hud = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const alert = h.documentElement.children.find(child => child.id === "yt-lang-loop-alert");
+  const tab = hud.children.find(child => child.className === "ytll-mobile-tab");
+  assert.equal(tab.textContent, "Loop !");
+  assert.equal(alert.hidden, false);
+  tab.dispatch("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 3);
+  assert.equal(audio.src, "blob:cue0");
+  assert.equal(audio.paused, false);
+  assert.equal(tab.textContent, "Loop");
+  assert.equal(alert.hidden, true);
+  assert.equal(h.updates.at(-1).dubError, "");
+});
+
+test("playing a later dub cue clears a previous error from the HUD and alert", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [
+    { start: 0, end: 1, sourceText: "first", targetText: "one" },
+    { start: 1, end: 2, sourceText: "second", targetText: "two" }
+  ]);
+  h.hooks.prepareDub();
+  h.hooks.addDubAudio(1);
+  h.video.paused = false;
+  h.video.currentTime = 1.1;
+  h.hooks.showDubFeedback("Cue synthesis failed", true);
+  const hud = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const alert = h.documentElement.children.find(child => child.id === "yt-lang-loop-alert");
+  const tab = hud.children.find(child => child.className === "ytll-mobile-tab");
+  assert.equal(tab.textContent, "Loop !");
+  assert.equal(alert.hidden, false);
+  h.hooks.syncDubPlayback(h.video);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.audios[0].src, "blob:cue1");
+  assert.equal(tab.textContent, "Loop");
+  assert.equal(alert.hidden, true);
 });
 
 test("seeks through block transitions and rejects invalid requests", async () => {

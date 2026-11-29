@@ -935,8 +935,12 @@
         ? previousVolume
         : (getVideoElement()?.volume ?? previousVolume);
       if (unlocked) {
+        const wasBlocked = dubAudioPlayBlocked;
         dubAudioUnlocked = true;
         dubAudioPlayBlocked = false;
+        if (wasBlocked || dubFeedback === "AI Dub: Tap video or Loop to enable dub audio") {
+          clearDubFeedback();
+        }
         const video = getVideoElement();
         if (video && !video.paused) syncDubPlayback(video);
       }
@@ -1137,6 +1141,7 @@
       }
     } else if (active) {
       lastMissingKeyNotice = "";
+      if (dubFeedback === "AI Dub: Azure Speech key is missing") clearDubFeedback();
     }
     if (shouldPrefetchAiDub(passResult)) ensureDubPrefetchForCurrentBlock();
   }
@@ -1924,6 +1929,7 @@
       }
       dubAudioUnlocked = true;
       dubAudioPlayBlocked = false;
+      if (dubFeedbackIsError) clearDubFeedback();
       preloadNextDubCue(activeDubCueIdx);
       if (waitingForDubBuffer) {
         waitingForDubBuffer = false;
@@ -1937,10 +1943,14 @@
       }
     } catch (error) {
       if (requestId === dubPlaybackRequest) {
-        dubAudioPlayBlocked = true;
-        dubFailedCueKeys.add(key);
+        const autoplayBlocked = error?.name === "NotAllowedError";
+        dubAudioPlayBlocked = autoplayBlocked;
+        if (autoplayBlocked) dubAudioUnlocked = false;
+        else dubFailedCueKeys.add(key);
         loadedDubCueKey = "";
-        showDubFeedback(error.message || "Could not play synthesized audio", true);
+        showDubFeedback(autoplayBlocked
+          ? "Tap video or Loop to enable dub audio"
+          : error.message || "Could not play synthesized audio", true);
         console.error("[YT Lang Loop] AI dub playback failed:", error);
         if (waitingForDubBuffer) {
           waitingForDubBuffer = false;
@@ -2014,10 +2024,12 @@
       loadedDubCueKey = "";
       startingDubCueKey = "";
       finishedDubCueKey = "";
+      if (dubAudioUnlocked) dubAudioPlayBlocked = false;
     }
 
     if (dubFailedCueKeys.has(key)) return;
     if (finishedDubCueKey === key) return;
+    if (dubAudioPlayBlocked && !dubAudioUnlocked) return;
     if (!dubAudioUrls.has(key) || startingDubCueKey === key) {
       if (!video.paused) {
         waitingForDubBuffer = true;
@@ -2034,11 +2046,21 @@
         dubAudio.paused &&
         !video.paused
       ) {
-        Promise.resolve(dubAudio.play?.()).then(() => {
+        const audio = dubAudio;
+        const requestId = dubPlaybackRequest;
+        Promise.resolve(audio.play?.()).then(() => {
+          if (requestId !== dubPlaybackRequest || audio !== dubAudio || loadedDubCueKey !== key) return;
           dubAudioUnlocked = true;
+          dubAudioPlayBlocked = false;
+          if (dubFeedbackIsError) clearDubFeedback();
         }).catch(error => {
+          if (requestId !== dubPlaybackRequest || audio !== dubAudio || loadedDubCueKey !== key) return;
           dubAudioPlayBlocked = true;
-          showDubFeedback(error.message || "Could not resume synthesized audio", true);
+          const autoplayBlocked = error?.name === "NotAllowedError";
+          if (autoplayBlocked) dubAudioUnlocked = false;
+          showDubFeedback(autoplayBlocked
+            ? "Tap video or Loop to enable dub audio"
+            : error.message || "Could not resume synthesized audio", true);
         });
       }
       return;

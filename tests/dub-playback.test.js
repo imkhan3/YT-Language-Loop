@@ -66,6 +66,7 @@ function createHarness(cues, blockSize = 5, speed = 1, manualPreloadTimer = fals
   const context = {
     Audio: MockAudio, URL: MockURL, Blob, console, structuredClone,
     atob: text => Buffer.from(text, "base64").toString("binary"),
+    btoa: text => Buffer.from(text, "binary").toString("base64"),
     window: {
       location: { href: "https://www.youtube.com/watch?v=video1" },
       addEventListener() {}
@@ -121,7 +122,14 @@ function createHarness(cues, blockSize = 5, speed = 1, manualPreloadTimer = fals
           dubDesiredCueKeys.add(key);
           storeDubCueAudio({ key, cueIdx: index, videoId: currentVideoId, generation: dubCacheGeneration }, "", "audio/wav");
         },
-        syncDubPlayback, stopDubPlayback, preloadNextDubCue,
+        syncDubPlayback, syncDubActivation, unlockDubAudio, showDubFeedback,
+        stopDubPlayback, preloadNextDubCue,
+        setKey(key) { ttsSettings.azureKey = key; },
+        failed(index) {
+          const cue = cues[index];
+          return dubFailedCueKeys.has(makeDubCueKey(cue, index, cueTargetText(cue)));
+        },
+        feedback() { return { text: dubFeedback, isError: dubFeedbackIsError }; },
         waitForDubEnd() { waitingForDubEnd = true; },
         activeAudio() { return dubAudio; },
         activeIndex() { return activeDubCueIdx; },
@@ -151,6 +159,123 @@ const cues = [
   { start: 2, end: 3, sourceText: "three", targetText: "three" }
 ];
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test("autoplay rejection waits for unlock and retries the same cue without blacklisting", async () => {
+  const h = createHarness(cues);
+  h.hooks.addUrl(0, "blob:0");
+  let attempts = 0;
+  const audio = h.audios[0];
+  const play = audio.play.bind(audio);
+  audio.play = () => {
+    if (++attempts === 1) {
+      const error = new Error("Autoplay blocked");
+      error.name = "NotAllowedError";
+      return Promise.reject(error);
+    }
+    return play();
+  };
+  h.hooks.syncDubPlayback(h.video);
+  await flush();
+  assert.equal(h.hooks.failed(0), false);
+  assert.equal(h.hooks.feedback().text, "AI Dub: Tap video or Loop to enable dub audio");
+  assert.equal(h.hooks.feedback().isError, true);
+  h.hooks.syncDubPlayback(h.video);
+  assert.equal(attempts, 1);
+  h.hooks.unlockDubAudio();
+  await flush();
+  assert.equal(attempts, 3);
+  assert.equal(h.hooks.activeIndex(), 0);
+  assert.equal(audio.src, "blob:0");
+  assert.equal(audio.paused, false);
+  assert.equal(h.hooks.feedback().isError, false);
+});
+
+test("a failed unlock preserves the blocked cue and error until a later gesture", async () => {
+  const h = createHarness(cues);
+  h.hooks.addUrl(0, "blob:0");
+  const audio = h.audios[0];
+  const play = audio.play.bind(audio);
+  let attempts = 0;
+  audio.play = () => {
+    if (++attempts <= 2) {
+      const error = new Error("Autoplay blocked");
+      error.name = "NotAllowedError";
+      return Promise.reject(error);
+    }
+    return play();
+  };
+  h.hooks.syncDubPlayback(h.video);
+  await flush();
+  h.hooks.unlockDubAudio();
+  await flush();
+  assert.equal(h.hooks.feedback().isError, true);
+  assert.equal(h.hooks.failed(0), false);
+  h.hooks.syncDubPlayback(h.video);
+  assert.equal(attempts, 2);
+  h.hooks.unlockDubAudio();
+  await flush();
+  assert.equal(attempts, 4);
+  assert.equal(audio.paused, false);
+  assert.equal(h.hooks.feedback().isError, false);
+});
+
+test("non-autoplay failures stay blacklisted while a later successful cue clears feedback", async () => {
+  const h = createHarness(cues);
+  h.hooks.addUrl(0, "blob:0");
+  h.hooks.addUrl(1, "blob:1");
+  const audio = h.audios[0];
+  const play = audio.play.bind(audio);
+  audio.play = () => Promise.reject(new Error("Decoder failed"));
+  h.hooks.syncDubPlayback(h.video);
+  await flush();
+  assert.equal(h.hooks.failed(0), true);
+  assert.equal(h.hooks.feedback().isError, true);
+  audio.play = play;
+  h.video.currentTime = 1.1;
+  h.hooks.syncDubPlayback(h.video);
+  await flush();
+  assert.equal(h.hooks.activeIndex(), 1);
+  assert.equal(h.hooks.feedback().isError, false);
+});
+
+test("resuming a cue clears errors and recovers from a later autoplay block", async () => {
+  const h = createHarness(cues);
+  h.hooks.addUrl(0, "blob:0");
+  h.hooks.syncDubPlayback(h.video);
+  await flush();
+  const audio = h.hooks.activeAudio();
+  audio.pause();
+  h.hooks.showDubFeedback("Previous cue failed", true);
+  h.hooks.syncDubPlayback(h.video);
+  await flush();
+  assert.equal(h.hooks.feedback().isError, false);
+  audio.pause();
+  const play = audio.play.bind(audio);
+  audio.play = () => {
+    audio.play = play;
+    const error = new Error("Autoplay blocked again");
+    error.name = "NotAllowedError";
+    return Promise.reject(error);
+  };
+  h.hooks.syncDubPlayback(h.video);
+  await flush();
+  assert.equal(h.hooks.feedback().text, "AI Dub: Tap video or Loop to enable dub audio");
+  h.hooks.unlockDubAudio();
+  await flush();
+  assert.equal(audio.paused, false);
+  assert.equal(h.hooks.feedback().isError, false);
+});
+
+test("activating dubbing clears the missing Azure key error", () => {
+  const h = createHarness([]);
+  h.hooks.setKey("");
+  h.hooks.syncDubActivation(null);
+  assert.equal(h.hooks.feedback().text, "AI Dub: Azure Speech key is missing");
+  h.hooks.setKey("key");
+  h.hooks.syncDubActivation(null);
+  assert.equal(h.hooks.feedback().isError, false);
+  assert.equal(h.hooks.feedback().text, "");
+});
 
 test("preload waits for canplay and cleans up its grace timer and listeners", async () => {
   const h = createHarness(cues, 5, 1, true);
