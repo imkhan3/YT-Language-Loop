@@ -66,6 +66,13 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
     }
     play() { this.playCount++; this.paused = false; return Promise.resolve(); }
     pause() { this.paused = true; }
+    finish() {
+      this.paused = true;
+      this.ended = true;
+      for (const listener of Array.from(this.listeners.get("ended") || [])) {
+        listener({ currentTarget: this });
+      }
+    }
   }
   const window = {
     location: { href: "https://www.youtube.com/watch?v=video1" },
@@ -173,6 +180,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
           storeDubCueAudio({ key, cueIdx: index, videoId: currentVideoId, generation: dubCacheGeneration }, "", "audio/wav");
         },
         shouldPrefetchAiDub, shouldUseAiDub, ensureDubPrefetchForCurrentBlock,
+        syncDubActivation, stopDubPlayback,
         applyPassSettings, runTransition, generateBilingualCuesForDubbing,
         buildBlocks, unlockDubAudio, findBatchSilences, splitBatchAudio,
         findDubCueIndexForTime, initForCurrentVideo,
@@ -180,7 +188,8 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
         desired() { return Array.from(dubDesiredCueKeys); },
         currentResult() { return currentPassResult; },
         currentPass() { return currentPassIdx; },
-        activeCue() { return activeDubCueIdx; }
+        activeCue() { return activeDubCueIdx; },
+        boostActive() { return deadAirBoostActive; }
       };
     })();`);
   vm.runInNewContext(source, context);
@@ -188,6 +197,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
     hooks: context.testHooks, video, window, sent, audios, revokedUrls,
     intervalCount() { return intervals.size; },
     tick() { for (const callback of [...intervals.values()]) callback(); },
+    advanceTo(value) { time = value; },
     message(message) { return messageListener(message); },
     setPageHandler(handler) { pageHandler = handler; },
     setRuntimeHandler(handler) { runtimeHandler = handler; },
@@ -352,6 +362,122 @@ test("the ticker stops when the final block finishes", () => {
   h.hooks.setTickerState("video1", true, true, false, false);
   h.tick();
   assert.equal(h.intervalCount(), 0);
+});
+
+async function startFinishedDub(cues, initialTime = 0.1) {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes, numPlaybacks: 2, subtitlesPerLoop: 5 },
+    { dubMode: "force", azureKey: "key" }, cues);
+  h.hooks.setPass(1);
+  cues.forEach((cue, index) => h.hooks.addUrl(index, `blob:${index}`));
+  h.advanceTo(initialTime);
+  h.video.paused = false;
+  h.hooks.syncDubActivation(null);
+  h.hooks.setTickerState("video1", true, true, false, false);
+  h.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  h.audios[0].finish();
+  return h;
+}
+
+test("speeds dead air after the dub and restores pass speed before the next cue", async () => {
+  const h = await startFinishedDub([
+    { start: 0, end: 3, sourceText: "first", targetText: "first" },
+    { start: 4, end: 5, sourceText: "second", targetText: "second" }
+  ]);
+  assert.equal(h.video.muted, true);
+  h.tick();
+  assert.equal(h.video.playbackRate, 2.5);
+  assert.equal(h.hooks.boostActive(), true);
+  h.advanceTo(0.5);
+  h.tick();
+  assert.equal(h.hooks.currentPass(), 1);
+  h.advanceTo(1.5);
+  h.tick();
+  assert.equal(h.hooks.currentPass(), 1);
+  assert.equal(h.video.playbackRate, 2.5);
+  h.advanceTo(2.5);
+  h.tick();
+  h.advanceTo(3.5);
+  h.tick();
+  h.advanceTo(3.79);
+  h.tick();
+  assert.equal(h.video.playbackRate, 2.5);
+  h.advanceTo(3.8);
+  h.tick();
+  assert.equal(h.video.playbackRate, 0.75);
+  assert.equal(h.hooks.boostActive(), false);
+  assert.equal(h.hooks.activeCue(), 0);
+  h.advanceTo(4.01);
+  h.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.activeCue(), 1);
+  assert.equal(h.video.playbackRate, 0.75);
+});
+
+test("the boost starts and stops at the exact hysteresis thresholds", async () => {
+  const h = await startFinishedDub([
+    { start: 0, end: 3.8, sourceText: "first", targetText: "first" },
+    { start: 4, end: 5, sourceText: "second", targetText: "second" }
+  ], 3.55);
+  h.tick();
+  assert.equal(h.video.playbackRate, 2.5);
+  h.advanceTo(3.8);
+  h.tick();
+  assert.equal(h.video.playbackRate, 0.75);
+});
+
+test("uses block end as the boundary and avoids boosting when too close", async () => {
+  const cue = { start: 0, end: 3, sourceText: "first", targetText: "first" };
+  const h = await startFinishedDub([cue]);
+  h.tick();
+  assert.equal(h.video.playbackRate, 2.5);
+  for (const time of [1.1, 2.1, 2.83]) {
+    h.advanceTo(time);
+    h.tick();
+  }
+  assert.equal(h.video.playbackRate, 2.5);
+  h.advanceTo(2.85);
+  h.tick();
+  assert.equal(h.video.playbackRate, 0.75);
+  assert.equal(h.hooks.currentPass(), 1);
+
+  const short = await startFinishedDub([cue], 2.6);
+  short.tick();
+  assert.equal(short.video.playbackRate, 0.75);
+  assert.equal(short.hooks.boostActive(), false);
+});
+
+test("stopping, disabling dubbing, and large jumps cancel the dead-air boost", async () => {
+  const cues = [
+    { start: 0, end: 3, sourceText: "first", targetText: "first" },
+    { start: 4, end: 5, sourceText: "second", targetText: "second" }
+  ];
+  const stopped = await startFinishedDub(cues);
+  stopped.tick();
+  stopped.hooks.stopDubPlayback();
+  assert.equal(stopped.hooks.boostActive(), false);
+  assert.equal(stopped.video.playbackRate, 0.75);
+
+  const disabled = await startFinishedDub(cues);
+  disabled.tick();
+  disabled.changeTts({ dubMode: "off", azureKey: "key" });
+  assert.equal(disabled.hooks.boostActive(), false);
+  assert.equal(disabled.video.playbackRate, 0.75);
+
+  const jumped = await startFinishedDub(cues);
+  jumped.tick();
+  jumped.advanceTo(1.5);
+  jumped.tick();
+  assert.equal(jumped.hooks.currentPass(), 0);
+  assert.equal(jumped.hooks.boostActive(), false);
+
+  const backwards = await startFinishedDub(cues, 1.5);
+  backwards.tick();
+  backwards.advanceTo(0.5);
+  backwards.tick();
+  assert.equal(backwards.hooks.currentPass(), 0);
+  assert.equal(backwards.hooks.boostActive(), false);
 });
 
 test("normalizes the legacy Gemini key without retaining the obsolete property", () => {

@@ -105,6 +105,7 @@
   let loadedDubCueKey = "";
   let startingDubCueKey = "";
   let finishedDubCueKey = "";
+  let deadAirBoostActive = false;
   let waitingForDubEnd = false;
   let waitingForDubBuffer = false;
   let pendingBlockTransition = null;
@@ -941,6 +942,11 @@
 
   function stopDubPlayback(resumeAfterWait = false) {
     const shouldResumeVideo = (waitingForDubEnd || waitingForDubBuffer) && resumeAfterWait;
+    if (deadAirBoostActive) {
+      const video = getVideoElement();
+      if (video) video.playbackRate = computePassSpeed(currentPassIdx);
+    }
+    deadAirBoostActive = false;
     dubPlaybackRequest += 1;
     if (cancelDubAudioLoad) cancelDubAudioLoad();
     dubAudio.pause?.();
@@ -1027,6 +1033,36 @@
 
   function shouldUseAiDub(passResult = currentPassResult) {
     return isAiDubCandidate(passResult) && Boolean(ttsSettings.azureKey.trim());
+  }
+
+  function getDeadAirTargetTime() {
+    if (
+      !shouldUseAiDub() ||
+      activeDubCueIdx < 0 ||
+      finishedDubCueKey !== activeDubCueKey ||
+      waitingForDubEnd ||
+      waitingForDubBuffer ||
+      !dubAudio.paused
+    ) return null;
+    const block = blocks[currentBlockIdx];
+    if (!block) return null;
+    const nextCue = activeDubCueIdx + 1 < block.subEndNum ? cues[activeDubCueIdx + 1] : null;
+    return nextCue ? Math.min(nextCue.start, block.end) : block.end;
+  }
+
+  function getDesiredVideoPlaybackRate(nowTime) {
+    const passSpeed = computePassSpeed(currentPassIdx);
+    const targetTime = getDeadAirTargetTime();
+    if (targetTime === null) {
+      deadAirBoostActive = false;
+      return passSpeed;
+    }
+    if (!deadAirBoostActive && nowTime <= targetTime - 0.45) {
+      deadAirBoostActive = true;
+    } else if (deadAirBoostActive && nowTime >= targetTime - 0.20) {
+      deadAirBoostActive = false;
+    }
+    return deadAirBoostActive ? Math.max(passSpeed, 2.5) : passSpeed;
   }
 
   function willAiDubHandlePass(passIdx, caps) {
@@ -2828,12 +2864,13 @@
       }
 
       const nowTime = video.currentTime;
+      const elapsed = nowTime - lastTickTime;
       if (
         blocks.length > 0 &&
         lastTickTime !== null &&
         !transitionInProgress &&
         programmaticSeekTarget === null &&
-        Math.abs(nowTime - lastTickTime) > 0.75
+        (elapsed < -0.75 || elapsed > Math.max(0.75, (video.playbackRate || 1) * 0.5))
       ) {
         stopDubPlayback();
         currentBlockIdx = findBlockIndexForTime(nowTime);
@@ -2864,7 +2901,7 @@
       if (!blk) return;
 
       // Enforce speed in case YouTube resets it
-      const expectedSpeed = computePassSpeed(currentPassIdx);
+      const expectedSpeed = getDesiredVideoPlaybackRate(nowTime);
       if (Math.abs(video.playbackRate - expectedSpeed) > 0.01) {
         video.playbackRate = expectedSpeed;
       }
