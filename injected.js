@@ -292,6 +292,15 @@
     }
   }
 
+  function sortCaptionTracks(tracks, langCode) {
+    return tracks.sort((a, b) => {
+      const aExact = (a.languageCode || "").toLowerCase() === langCode.toLowerCase() ? 0 : 1;
+      const bExact = (b.languageCode || "").toLowerCase() === langCode.toLowerCase() ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+      return (a.kind === "asr" ? 1 : 0) - (b.kind === "asr" ? 1 : 0);
+    });
+  }
+
   async function fetchSubtitlesForLang(langCode) {
     const videoId = getVideoId();
     if (!videoId) return { ok: false, reason: "No video ID" };
@@ -312,20 +321,20 @@
 
     // 2. Try fetching directly from captionTracks baseUrl
     const tracks = await getCaptionTracks();
-    const matching = tracks.filter(
-      (t) => matchesLang(t.languageCode, langCode) || matchesLang(t.name?.simpleText, langCode)
+    const codeMatches = tracks.filter(t => matchesLang(t.languageCode, langCode));
+    const nameMatches = tracks.filter(t =>
+      (!t.languageCode || t.languageCode.toLowerCase() === "und") &&
+      matchesLang(t.name?.simpleText, langCode)
     );
+    const matching = [
+      ...sortCaptionTracks(codeMatches, langCode),
+      ...sortCaptionTracks(nameMatches, langCode)
+    ];
 
-    if (matching.length > 0) {
-      matching.sort((a, b) => {
-        const aAsr = a.kind === "asr" ? 1 : 0;
-        const bAsr = b.kind === "asr" ? 1 : 0;
-        return aAsr - bAsr;
-      });
-
-      const track = matching[0];
+    for (const track of matching) {
       try {
         const url = new URL(track.baseUrl, window.location.origin);
+        url.host = window.location.host;
         url.searchParams.set("fmt", "json3");
         const res = await origFetch(url.toString(), { credentials: "include" });
         if (res.ok) {
@@ -378,10 +387,8 @@
     throw new Error("No captions available for this video.");
   }
 
-  // Prefer manual track over auto-generated (asr)
   const findBestTrack = (lang) =>
-    tracks.find((t) => t.languageCode === lang && t.kind !== "asr") ||
-    tracks.find((t) => t.languageCode === lang);
+    sortCaptionTracks(tracks.filter(t => matchesLang(t.languageCode, lang)), lang)[0];
 
   let sourceTrack = findBestTrack(sourceLang);
   let targetTrack = findBestTrack(targetLang);

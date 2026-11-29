@@ -114,3 +114,76 @@ test("bilingual generation uses the original fetch without recapturing timedtext
   assert.equal(h.messages.length, 0);
   assert.equal(h.timedtextCache.size, 0);
 });
+
+test("caption fetch prefers language codes over misleading names and uses the mobile host", async () => {
+  const tracks = [
+    { languageCode: "en-US", name: { simpleText: "English (translated from Arabic)" }, baseUrl: "https://www.youtube.com/api/timedtext?track=english" },
+    { languageCode: "ar-SA", kind: "asr", baseUrl: "https://www.youtube.com/api/timedtext?track=arabic-auto" },
+    { languageCode: "ar-SA", baseUrl: "https://www.youtube.com/api/timedtext?track=arabic-manual" },
+    { languageCode: "ar", kind: "asr", baseUrl: "https://www.youtube.com/api/timedtext?track=arabic-exact" }
+  ];
+  const player = { getPlayerResponse: () => ({ captions: { playerCaptionsTracklistRenderer: { captionTracks: tracks } } }) };
+  const urls = [];
+  const h = createHarness(player, async url => {
+    urls.push(new URL(url));
+    return { ok: true, text: async () => '{"events":[]}' };
+  });
+  h.window.location.host = "m.youtube.com";
+  h.window.location.origin = "https://m.youtube.com";
+  h.window.location.href = "https://m.youtube.com/watch?v=video1";
+  assert.equal((await h.fetchSubtitlesForLang("ar")).ok, true);
+  assert.equal(urls[0].host, "m.youtube.com");
+  assert.equal(urls[0].searchParams.get("track"), "arabic-exact");
+
+  h.window.location.href = "https://m.youtube.com/watch?v=video2";
+  tracks.pop();
+  assert.equal((await h.fetchSubtitlesForLang("ar")).ok, true);
+  assert.equal(urls[1].searchParams.get("track"), "arabic-manual");
+  h.window.location.href = "https://m.youtube.com/watch?v=video3";
+  tracks.splice(1);
+  assert.equal((await h.fetchSubtitlesForLang("ar")).ok, false);
+  assert.equal(urls.length, 2);
+});
+
+test("caption fetch tries other matching tracks when the preferred track fails", async () => {
+  const tracks = [
+    { languageCode: "ar", baseUrl: "https://www.youtube.com/api/timedtext?track=exact" },
+    { languageCode: "ar-SA", baseUrl: "https://www.youtube.com/api/timedtext?track=regional" },
+    { name: { simpleText: "Arabic" }, baseUrl: "https://www.youtube.com/api/timedtext?track=name" }
+  ];
+  const player = { getPlayerResponse: () => ({ captions: { playerCaptionsTracklistRenderer: { captionTracks: tracks } } }) };
+  const requested = [];
+  const h = createHarness(player, async url => {
+    const track = new URL(url).searchParams.get("track");
+    requested.push(track);
+    return { ok: track === "name", text: async () => '{"events":[]}' };
+  });
+  assert.equal((await h.fetchSubtitlesForLang("ar")).ok, true);
+  assert.deepEqual(requested, ["exact", "regional", "name"]);
+});
+
+test("bilingual generation selects regional language tracks and prefers exact and manual tracks", async () => {
+  const tracks = [
+    { languageCode: "en-US", kind: "asr", baseUrl: "https://www.youtube.com/api/timedtext?track=en-auto" },
+    { languageCode: "en-US", baseUrl: "https://www.youtube.com/api/timedtext?track=en-manual" },
+    { languageCode: "ar-SA", baseUrl: "https://www.youtube.com/api/timedtext?track=ar-regional" },
+    { languageCode: "ar", kind: "asr", baseUrl: "https://www.youtube.com/api/timedtext?track=ar-exact" }
+  ];
+  const player = { getPlayerResponse: () => ({ captions: { playerCaptionsTracklistRenderer: { captionTracks: tracks } } }) };
+  const urls = [];
+  const h = createHarness(player, async url => {
+    urls.push(new URL(url));
+    return { ok: true, text: async () => JSON.stringify({ events: [
+      { tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "test" }] }
+    ] }) };
+  });
+  h.window.location.host = "m.youtube.com";
+  await h.generateBilingualSrt("en", "ar");
+  assert.deepEqual(urls.map(url => url.searchParams.get("track")), ["en-manual", "ar-exact"]);
+  assert.ok(urls.every(url => url.host === "m.youtube.com" && !url.searchParams.has("tlang")));
+  urls.length = 0;
+  tracks.pop();
+  await h.generateBilingualSrt("en", "ar");
+  assert.deepEqual(urls.map(url => url.searchParams.get("track")), ["en-manual", "ar-regional"]);
+  assert.ok(urls.every(url => !url.searchParams.has("tlang")));
+});

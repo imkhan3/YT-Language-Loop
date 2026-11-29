@@ -8,7 +8,7 @@ class Element {
   constructor() {
     this.children = [];
     this.listeners = {};
-    this.textContent = "";
+    this._textContent = "";
     this.value = "";
     this.open = false;
     this.scrollCount = 0;
@@ -23,6 +23,8 @@ class Element {
       remove: name => classes.delete(name)
     };
   }
+  get textContent() { return this._textContent; }
+  set textContent(value) { this._textContent = value; this.children = []; }
   addEventListener(type, listener) { this.listeners[type] = listener; }
   dispatch(type) { return this.listeners[type]?.({}); }
   append(...children) { this.children.push(...children); }
@@ -123,6 +125,10 @@ function payload() {
   };
 }
 
+function descendantText(element) {
+  return [element.textContent, ...element.children.flatMap(descendantText)];
+}
+
 test("renders safe cue text, progress, direction, blocks, and seeks", async () => {
   const h = createHarness();
   h.hooks.renderTranscript(payload());
@@ -213,6 +219,61 @@ test("initialization loads voice maps and seeds legacy voices for the stored tar
   await fresh.hooks.init();
   assert.equal(fresh.element("azureVoice").value, "en-US-AndrewNeural");
   assert.equal(fresh.stored.ttsSettings.azureVoice, "en-US-AndrewNeural");
+});
+
+test("swap updates languages, voice, playback labels, cache status, and transcript", async () => {
+  const h = createHarness({
+    settings: { targetLang: "ar", sourceLang: "en" },
+    ttsSettings: {
+      azureVoice: "ar-SA-ZariyahNeural",
+      voicesByLang: { ar: "ar-SA-ZariyahNeural", en: "en-US-AvaNeural" }
+    }
+  }, true);
+  await h.hooks.init();
+  h.sent.length = 0;
+  h.setGetTranscript(async () => {
+    assert.equal(h.stored.settings.targetLang, "en");
+    assert.equal(h.stored.ttsSettings.azureVoice, "en-US-AvaNeural");
+    return { ...payload(), sourceLang: "ar", targetLang: "en" };
+  });
+  await h.element("swapLangsBtn").dispatch("click");
+  assert.equal(h.element("targetLang").value, "en");
+  assert.equal(h.element("sourceLang").value, "ar");
+  assert.equal(h.element("azureVoice").value, "en-US-AvaNeural");
+  assert.equal(h.stored.settings.sourceLang, "ar");
+  assert.equal(h.stored.ttsSettings.voicesByLang.ar, "ar-SA-ZariyahNeural");
+  assert.ok(h.writes.at(-1).settings && h.writes.at(-1).ttsSettings);
+  const labels = descendantText(h.element("playback-list"));
+  assert.ok(labels.includes("Target (en)"));
+  assert.ok(labels.includes("Source (ar)"));
+  assert.ok(!labels.includes("Target (ar)"));
+  const statusRequest = h.sent.find(message => message.type === "YTLL_GET_VIDEO_STATUS");
+  assert.equal(statusRequest.sourceLang, "ar");
+  assert.equal(statusRequest.targetLang, "en");
+  assert.equal(h.element("videoCacheStatus").textContent, "Video cache: Not stored yet");
+  assert.ok(h.sent.some(message => message.type === "YTLL_GET_TRANSCRIPT"));
+  assert.equal(h.element("transcriptList").children[0].children[1].dir, "rtl");
+
+  h.setGetTranscript(async () => ({ ...payload(), sourceLang: "en", targetLang: "ar" }));
+  await h.element("swapLangsBtn").dispatch("click");
+  assert.equal(h.element("azureVoice").value, "ar-SA-ZariyahNeural");
+  assert.equal(h.stored.settings.targetLang, "ar");
+  assert.equal(h.stored.settings.sourceLang, "en");
+});
+
+test("changing languages or resetting refreshes cache status for the current pair", async () => {
+  const h = createHarness({}, true);
+  await h.hooks.init();
+  h.sent.length = 0;
+  h.element("targetLang").value = "en";
+  await h.element("targetLang").dispatch("change");
+  h.element("sourceLang").value = "ar";
+  await h.element("sourceLang").dispatch("change");
+  await h.element("resetBtn").dispatch("click");
+  const requests = h.sent.filter(message => message.type === "YTLL_GET_VIDEO_STATUS");
+  assert.deepEqual(requests.map(({ sourceLang, targetLang }) => [sourceLang, targetLang]), [
+    ["en", "en"], ["ar", "en"], ["en", "ar"]
+  ]);
 });
 
 test("accepts only active-tab updates and preserves the user's scroll position", () => {

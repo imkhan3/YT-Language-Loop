@@ -276,10 +276,16 @@ main.disabled {
   align-items: center;
 }
 
-.grid-2 {
+.language-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: end;
+  gap: 8px;
+}
+
+.language-row > .field,
+.language-row select {
+  min-width: 0;
 }
 
 .field {
@@ -451,6 +457,12 @@ select:focus {
 
 .btn-secondary:hover {
   background: #eef1f5;
+}
+
+.swap-langs-btn {
+  padding: 5px 8px;
+  font-size: 16px;
+  line-height: 1;
 }
 
 .status {

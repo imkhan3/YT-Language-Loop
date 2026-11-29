@@ -7,9 +7,13 @@ const vm = require("node:vm");
 function createHarness() {
   const updates = [];
   const cacheWrites = [];
+  const pageRequests = [];
   let messageListener;
+  let storageListener;
   let translate = async () => ({ ok: true, translations: {} });
   let pageResult;
+  let fetchCaptions;
+  let cachedVideo;
   let windowMessageListener;
   let stored = {};
   let seekListener;
@@ -34,7 +38,13 @@ function createHarness() {
       if (type === "message") windowMessageListener = listener;
     },
     postMessage(message) {
-      if (message.action === "GENERATE_BILINGUAL_SRT" && pageResult) {
+      pageRequests.push(message);
+      if (message.action === "FETCH_SOURCE_EVENTS" && fetchCaptions) {
+        Promise.resolve(fetchCaptions(message.payload.langCode)).then(result => windowMessageListener({
+          source: window,
+          data: { source: "yt-lang-loop-page", id: message.id, result }
+        }));
+      } else if (message.action === "GENERATE_BILINGUAL_SRT" && pageResult) {
         queueMicrotask(() => windowMessageListener({
           source: window,
           data: { source: "yt-lang-loop-page", id: message.id, result: pageResult }
@@ -58,12 +68,13 @@ function createHarness() {
         if (message.type === "YTLL_TRANSCRIPT_UPDATED") updates.push(message);
         if (message.type === "YTLL_TRANSLATE_BATCH") return translate(message);
         if (message.type === "YTLL_VIDEO_CACHE_PUT") cacheWrites.push(message);
+        if (message.type === "YTLL_VIDEO_CACHE_GET" && cachedVideo) return cachedVideo;
         return { ok: true };
       }
     },
     storage: {
       local: { async get() { return stored; } },
-      onChanged: { addListener() {} }
+      onChanged: { addListener(listener) { storageListener = listener; } }
     }
   };
   const context = {
@@ -77,7 +88,7 @@ function createHarness() {
     window,
     console,
     structuredClone,
-    setTimeout() { return 1; },
+    setTimeout(callback, delay) { if (delay === 600) queueMicrotask(callback); return 1; },
     clearTimeout() {},
     setInterval() { return 1; },
     clearInterval() {}
@@ -96,9 +107,17 @@ function createHarness() {
           rebuildBlocksAndSync();
         },
         enableTranslation() {
+          settings.enabled = true;
           ttsSettings.geminiApiKey = "test-key";
           scheduleTranslationBatches();
         },
+        setTranslationKey(key) { ttsSettings.geminiApiKey = key; },
+        setEnabled(enabled) { settings.enabled = enabled; },
+        allowCache() { videoCacheSuppressed = false; },
+        fetchCaptions(maxAttempts) {
+          return fetchSingleLanguageCaptions(currentVideoId, captionGenerationRequest, maxAttempts);
+        },
+        captionError() { return captionLoadError; },
         saveCache() {
           videoCacheSuppressed = false;
           return saveVideoCache();
@@ -124,6 +143,7 @@ function createHarness() {
     message: message => messageListener(message),
     updates,
     cacheWrites,
+    pageRequests,
     video,
     window,
     capture(payload) {
@@ -133,6 +153,9 @@ function createHarness() {
     },
     setTranslate(fn) { translate = fn; },
     setPageResult(result) { pageResult = result; },
+    setFetchCaptions(fn) { fetchCaptions = fn; },
+    setCachedVideo(value) { cachedVideo = value; },
+    changeSettings(value) { storageListener({ settings: { newValue: value } }, "local"); },
     setStored(value) { stored = value; }
   };
 }
@@ -174,6 +197,8 @@ ${second}`;
     assert.equal(cue.sourceText, "مرحبا");
     assert.equal(cue.targetText, "Hello");
   }
+  h.hooks.setLanguages("ar-SA", "en-US");
+  assert.equal(h.hooks.parseSrt(srt("Hello", "مرحبا"))[0].sourceText, "مرحبا");
 });
 
 test("Arabic clause punctuation splits cues at both duration thresholds", () => {
@@ -196,7 +221,7 @@ test("Arabic clause punctuation splits cues at both duration thresholds", () => 
 test("subtitle overlay sets direction on both lines", () => {
   const h = createHarness();
   h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "مرحبا", targetText: "Hello" }]);
-  h.hooks.setLanguages("ar", "en");
+  h.hooks.setLanguages("ar-SA", "en-US");
   const overlay = {}, source = {}, target = {};
   h.hooks.setOverlay(overlay, source, target);
   h.hooks.renderCustomSubtitle();
@@ -226,6 +251,73 @@ test("captured timedtext only populates the configured source language", async (
   h.hooks.skipCaptionGeneration();
   await h.capture({ videoId: "video1", lang: "en", raw });
   assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).cues.length, 1);
+});
+
+test("caption fetch retries the source before loading target-only captions", async () => {
+  const h = createHarness();
+  h.hooks.seed("video1", []);
+  h.hooks.setLanguages("ar", "en");
+  h.hooks.setEnabled(true);
+  h.hooks.setTranslationKey("key");
+  const raw = JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "Hello" }] }] });
+  let translations = 0;
+  h.setTranslate(() => { translations++; return Promise.resolve({ ok: true, translations: {} }); });
+  h.setFetchCaptions(lang => lang === "en" ? { ok: true, raw } : { ok: false, reason: "missing" });
+  assert.equal((await h.hooks.fetchCaptions(2)).ok, true);
+  assert.deepEqual(h.pageRequests.filter(request => request.action === "FETCH_SOURCE_EVENTS")
+    .map(request => request.payload.langCode), ["ar", "ar", "en"]);
+  const [cue] = (await h.message({ type: "YTLL_GET_TRANSCRIPT" })).cues;
+  assert.equal(cue.sourceText, "");
+  assert.equal(cue.targetText, "Hello");
+  assert.equal(h.hooks.captionError(), 'Source "ar" captions not found (loaded "en")');
+  assert.equal(translations, 0);
+});
+
+test("caption fetch uses a source track that appears on a later attempt", async () => {
+  const h = createHarness();
+  h.hooks.seed("video1", []);
+  h.hooks.setLanguages("ar", "en");
+  h.hooks.setEnabled(true);
+  h.hooks.setTranslationKey("key");
+  const raw = JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "مرحبا" }] }] });
+  let requests = 0;
+  h.setFetchCaptions(() => ++requests === 1 ? { ok: false } : { ok: true, raw });
+  await h.hooks.fetchCaptions(2);
+  assert.deepEqual(h.pageRequests.filter(request => request.action === "FETCH_SOURCE_EVENTS")
+    .map(request => request.payload.langCode), ["ar", "ar"]);
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).cues[0].sourceText, "مرحبا");
+});
+
+test("disabled initialization and block rebuild do not start translation or caption generation", async () => {
+  const h = createHarness();
+  let translations = 0;
+  h.setTranslate(() => { translations++; return Promise.resolve({ ok: true, translations: {} }); });
+  h.hooks.setTranslationKey("key");
+  h.hooks.seed("video1", structuredClone(sampleCues));
+  assert.equal(translations, 0);
+  h.hooks.seed("", []);
+  h.setCachedVideo({ ok: true, found: true, cues: structuredClone(sampleCues) });
+  await h.hooks.initForCurrentVideo();
+  assert.equal(translations, 0);
+  assert.equal(h.pageRequests.some(request => request.action === "GENERATE_BILINGUAL_SRT"), false);
+  h.changeSettings({ enabled: true, sourceLang: "en", targetLang: "ar" });
+  assert.equal(translations, 1);
+
+  const noKey = createHarness();
+  noKey.hooks.setEnabled(false);
+  noKey.setCachedVideo({ ok: true, found: true, cues: structuredClone(sampleCues) });
+  await noKey.hooks.initForCurrentVideo();
+  assert.equal(noKey.pageRequests.some(request => request.action === "GENERATE_BILINGUAL_SRT"), false);
+});
+
+test("cached target-only captions retain a missing-source status", async () => {
+  const h = createHarness();
+  h.setStored({ settings: { sourceLang: "ar", targetLang: "en" } });
+  h.setCachedVideo({ ok: true, found: true, cues: [
+    { start: 0, end: 1, sourceText: "", targetText: "Hello" }
+  ] });
+  await h.hooks.initForCurrentVideo();
+  assert.equal(h.hooks.captionError(), 'Source "ar" captions not found (loaded "en")');
 });
 
 test("publishes and returns transcript snapshots, including empty navigation state", async () => {
@@ -293,6 +385,7 @@ test("publishes loaded SRT cues and generated translations", async () => {
   assert.equal(h.updates.at(-1).cues.length, 3);
 
   h.hooks.seed("video1", structuredClone(sampleCues));
+  h.hooks.allowCache();
   h.setPageResult({
     ok: true,
     srt: "1\n00:00:02,000 --> 00:00:04,000\nsecond\n\n" +
@@ -300,6 +393,7 @@ test("publishes loaded SRT cues and generated translations", async () => {
   });
   await h.hooks.reloadGeneratedCaptions("video1", { sourceLang: "en", targetLang: "ar" }, 0);
   assert.equal(h.updates.at(-1).cues[1].targetText, "translated");
+  assert.equal(h.cacheWrites.at(-1).cues[1].targetText, "translated");
 });
 
 test("publishes cue resets on reload and preserves cues when cache is cleared", async () => {

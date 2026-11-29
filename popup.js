@@ -60,6 +60,7 @@ const els = {
   main: document.getElementById("settings-form"),
   targetLang: document.getElementById("targetLang"),
   sourceLang: document.getElementById("sourceLang"),
+  swapLangsBtn: document.getElementById("swapLangsBtn"),
   subtitlesPerLoop: document.getElementById("subtitlesPerLoop"),
   numPlaybacks: document.getElementById("numPlaybacks"),
   playbackList: document.getElementById("playback-list"),
@@ -725,17 +726,27 @@ function bindEvents() {
     saveSettings();
   });
 
-  els.targetLang.addEventListener("change", () => {
+  els.swapLangsBtn.addEventListener("click", async () => {
+    [state.targetLang, state.sourceLang] = [state.sourceLang, state.targetLang];
+    syncFormFromState();
+    switchVoiceForTargetLanguage();
+    await saveSettings(true);
+    await Promise.all([refreshVideoCacheStatus(), refreshTranscript()]);
+  });
+
+  els.targetLang.addEventListener("change", async () => {
     state.targetLang = els.targetLang.value;
     switchVoiceForTargetLanguage();
     renderPlaybacks();
-    return saveSettings(true);
+    await saveSettings(true);
+    await refreshVideoCacheStatus();
   });
 
-  els.sourceLang.addEventListener("change", () => {
+  els.sourceLang.addEventListener("change", async () => {
     state.sourceLang = els.sourceLang.value;
     renderPlaybacks();
-    saveSettings();
+    await saveSettings();
+    await refreshVideoCacheStatus();
   });
 
   els.subtitlesPerLoop.addEventListener("change", () => {
@@ -753,16 +764,18 @@ function bindEvents() {
     saveSettings();
   });
 
-  els.resetBtn.addEventListener("click", () => {
+  els.resetBtn.addEventListener("click", async () => {
     const previousTarget = state.targetLang;
     state = structuredClone(DEFAULT_SETTINGS);
     playbackCache = structuredClone(DEFAULT_SETTINGS.playbacks);
     syncFormFromState();
     if (state.targetLang !== previousTarget) {
       switchVoiceForTargetLanguage();
-      return saveSettings(true);
+      await saveSettings(true);
+    } else {
+      await saveSettings();
     }
-    return saveSettings();
+    await refreshVideoCacheStatus();
   });
 
   els.reloadCaptionsBtn.addEventListener("click", reloadCaptions);

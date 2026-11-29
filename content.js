@@ -24,7 +24,6 @@
     overflowBehavior: "speedup"
   };
   const TRANSLATION_BATCH_SIZE = 25;
-  const RTL_LANGS = ["ar", "he", "fa", "ur"];
 
   let settings = structuredClone(DEFAULT_SETTINGS);
   let ttsSettings = { ...DEFAULT_TTS_SETTINGS };
@@ -180,6 +179,10 @@
     const candidateCode = candidate.toLowerCase();
     const configuredCode = configured.toLowerCase();
     return candidateCode === configuredCode || candidateCode.startsWith(`${configuredCode}-`);
+  }
+
+  function isRtlLang(lang) {
+    return /^(ar|he|fa|ur)(-|$)/i.test(lang || "");
   }
 
   window.addEventListener("message", async (event) => {
@@ -466,8 +469,8 @@
 
     return normalizeCues(
       groups.map((group) => {
-        const targetIsRtl = RTL_LANGS.includes(settings.targetLang);
-        const sourceIsRtl = RTL_LANGS.includes(settings.sourceLang);
+        const targetIsRtl = isRtlLang(settings.targetLang);
+        const sourceIsRtl = isRtlLang(settings.sourceLang);
         const rtlScriptCues = targetIsRtl !== sourceIsRtl
           ? group.cues.filter((cue) => /[\u0590-\u08FF]/.test(cue.text))
           : [];
@@ -542,7 +545,8 @@
         } else {
           stopDubPlayback();
           clearDubAudioUrls();
-          if (cues.length > 0) {
+          const updatedExistingCues = cues.length > 0;
+          if (updatedExistingCues) {
             for (const cue of cues) {
               const midpoint = (cue.start + cue.end) / 2;
               const overlapMatches = segments.filter(segment => {
@@ -567,6 +571,7 @@
           }
           updateHud();
           renderCustomSubtitle();
+          if (updatedExistingCues) await saveVideoCache();
         }
         updateHud();
         return { ok: true, segments: segments.length };
@@ -600,19 +605,20 @@
   }
 
   async function fetchSingleLanguageCaptions(videoId, requestId, maxAttempts = 8) {
-    const languages = [...new Set([settings.targetLang, settings.sourceLang].filter(Boolean))];
-    let reason = `No "${settings.targetLang}" or "${settings.sourceLang}" captions found`;
-    const sourceFirstLanguages = [settings.sourceLang, settings.targetLang].filter(Boolean);
-    const orderedLanguages = [...new Set([...sourceFirstLanguages, ...languages])];
+    const sourceLang = settings.sourceLang;
+    const targetLang = settings.targetLang;
+    const languages = [sourceLang];
+    if (targetLang && targetLang !== sourceLang) languages.push(targetLang);
+    let reason = `No "${sourceLang}" captions found`;
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (requestId !== captionGenerationRequest || getVideoIdFromUrl() !== videoId) {
-        return { ok: false, canceled: true };
-      }
-      if (usingSrt) return { ok: true, manual: true, segments: cues.length };
-      if (cues.length > 0) return { ok: true, segments: cues.length };
+    for (const langCode of languages.filter(Boolean)) {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (requestId !== captionGenerationRequest || getVideoIdFromUrl() !== videoId) {
+          return { ok: false, canceled: true };
+        }
+        if (usingSrt) return { ok: true, manual: true, segments: cues.length };
+        if (cues.length > 0) return { ok: true, segments: cues.length };
 
-      for (const langCode of orderedLanguages) {
         const result = await sendToPage("FETCH_SOURCE_EVENTS", { langCode });
         if (requestId !== captionGenerationRequest || getVideoIdFromUrl() !== videoId) {
           return { ok: false, canceled: true };
@@ -637,13 +643,16 @@
               }));
             })();
           if (segmented.length > 0) {
-            cues = segmented;
+            const targetOnly = langCode !== sourceLang;
+            cues = targetOnly
+              ? segmented.map(cue => ({ ...cue, sourceText: "", targetText: cue.sourceText }))
+              : segmented;
             videoCacheSource = "live";
-            captionLoadError = "";
+            captionLoadError = targetOnly
+              ? `Source "${sourceLang}" captions not found (loaded "${targetLang}")`
+              : "";
             rebuildBlocksAndSync();
-            if (ttsSettings.geminiApiKey.trim()) {
-              scheduleTranslationBatches();
-            } else if (cues.some(cueNeedsGeneratedTranslation)) {
+            if (settings.enabled && !ttsSettings.geminiApiKey.trim() && cues.some(cueNeedsGeneratedTranslation)) {
               generateBilingualCuesForDubbing(cues);
             }
             await saveVideoCache();
@@ -654,9 +663,8 @@
         } else if (result?.reason) {
           reason = result.reason;
         }
+        if (attempt < maxAttempts - 1) await new Promise((resolve) => setTimeout(resolve, 600));
       }
-
-      if (attempt < maxAttempts - 1) await new Promise((resolve) => setTimeout(resolve, 600));
     }
 
     captionLoadError = reason;
@@ -1057,7 +1065,6 @@
     if (typeof cue?.targetText === "string" && cue.targetText.trim()) {
       return cue.targetText.trim();
     }
-    if (usingSrt) return "";
     return "";
   }
 
@@ -1069,7 +1076,7 @@
   }
 
   async function generateBilingualCuesForDubbing(cuesToCheck) {
-    if (usingSrt || !currentVideoId || !cuesToCheck.some(cueNeedsGeneratedTranslation)) return;
+    if (!settings.enabled || usingSrt || !currentVideoId || !cuesToCheck.some(cueNeedsGeneratedTranslation)) return;
 
     if (ttsSettings.geminiApiKey.trim()) {
       scheduleTranslationBatches();
@@ -1137,6 +1144,7 @@
 
   function scheduleTranslationBatches() {
     if (
+      !settings.enabled ||
       usingSrt ||
       !currentVideoId ||
       !ttsSettings.geminiApiKey.trim() ||
@@ -2264,7 +2272,7 @@
     }
     updateHud();
     renderCustomSubtitle();
-    if (!usingSrt && ttsSettings.geminiApiKey.trim()) {
+    if (settings.enabled && !usingSrt && ttsSettings.geminiApiKey.trim()) {
       scheduleTranslationBatches();
     }
   }
@@ -2281,8 +2289,8 @@
     const subMode = getPassConfig(currentPassIdx).subMode;
     const targetLine = hud.subtitleTargetLine;
     const sourceLine = hud.subtitleSourceLine;
-    targetLine.dir = RTL_LANGS.includes(settings.targetLang) ? "rtl" : "ltr";
-    sourceLine.dir = RTL_LANGS.includes(settings.sourceLang) ? "rtl" : "ltr";
+    targetLine.dir = isRtlLang(settings.targetLang) ? "rtl" : "ltr";
+    sourceLine.dir = isRtlLang(settings.sourceLang) ? "rtl" : "ltr";
     if (!hasCustomOverlaySubs() || !settings.enabled || !video || subMode === "off") {
       targetLine.hidden = true;
       sourceLine.hidden = true;
@@ -2984,10 +2992,11 @@
         };
         videoCacheSource = "cache";
         videoCacheSavedAt = Number.isFinite(cached.updatedAt) ? cached.updatedAt : null;
+        if (cues.every(cue => !cue.sourceText.trim()) && cues.some(cue => cue.targetText.trim())) {
+          captionLoadError = `Source "${settings.sourceLang}" captions not found (loaded "${settings.targetLang}")`;
+        }
         rebuildBlocksAndSync();
-        if (ttsSettings.geminiApiKey.trim() && cues.some(cueNeedsGeneratedTranslation)) {
-          scheduleTranslationBatches();
-        } else if (cues.some(cueNeedsGeneratedTranslation)) {
+        if (settings.enabled && !ttsSettings.geminiApiKey.trim() && cues.some(cueNeedsGeneratedTranslation)) {
           generateBilingualCuesForDubbing(cues);
         }
         updateHud();
@@ -3198,29 +3207,31 @@
   browser.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
 
+    let geminiKeyChanged = false;
     if (changes.ttsSettings) {
       lastAppliedPassConfig = null;
       passConfigRevision++;
       const previousVoice = getActiveAzureVoice();
       const previousGeminiKey = ttsSettings.geminiApiKey;
       ttsSettings = normalizeTtsSettings(changes.ttsSettings.newValue);
+      geminiKeyChanged = ttsSettings.geminiApiKey.trim() && ttsSettings.geminiApiKey !== previousGeminiKey;
       lastMissingKeyNotice = "";
       stopDubPlayback();
       if (previousVoice !== getActiveAzureVoice()) clearDubAudioUrls();
-      if (ttsSettings.geminiApiKey.trim() && ttsSettings.geminiApiKey !== previousGeminiKey) {
-        scheduleTranslationBatches();
-      }
-      const caps = lastKnownCaps?.videoId === currentVideoId ? lastKnownCaps.caps : null;
-      const currentConfig = getPassConfig(currentPassIdx);
-      const needsAudioRestore = !changes.settings && settings.enabled && loopActive &&
-        currentConfig.audioMode === "target" &&
-        (lastPlayerAudio?.videoId !== currentVideoId || lastPlayerAudio.audioLang !== currentConfig.audioLang) &&
-        !willAiDubHandlePass(currentPassIdx, caps);
-      if (needsAudioRestore) currentPassResult = null;
-      syncDubActivation(currentPassResult);
-      updateHud(currentPassResult?.caps, currentPassResult?.audioRes, currentPassResult?.subRes);
-      if (needsAudioRestore) {
-        applyPassSettings(currentPassIdx);
+      if (!changes.settings) {
+        if (geminiKeyChanged) scheduleTranslationBatches();
+        const caps = lastKnownCaps?.videoId === currentVideoId ? lastKnownCaps.caps : null;
+        const currentConfig = getPassConfig(currentPassIdx);
+        const needsAudioRestore = settings.enabled && loopActive &&
+          currentConfig.audioMode === "target" &&
+          (lastPlayerAudio?.videoId !== currentVideoId || lastPlayerAudio.audioLang !== currentConfig.audioLang) &&
+          !willAiDubHandlePass(currentPassIdx, caps);
+        if (needsAudioRestore) currentPassResult = null;
+        syncDubActivation(currentPassResult);
+        updateHud(currentPassResult?.caps, currentPassResult?.audioRes, currentPassResult?.subRes);
+        if (needsAudioRestore) {
+          applyPassSettings(currentPassIdx);
+        }
       }
     }
 
@@ -3238,6 +3249,11 @@
     if (previousVoice !== getActiveAzureVoice()) {
       stopDubPlayback();
       clearDubAudioUrls();
+    }
+    if (prevEnabled && !settings.enabled) {
+      translationGeneration += 1;
+      translationQueue = [];
+      translationInFlight.clear();
     }
     syncLoopTickerState();
 
@@ -3279,11 +3295,19 @@
     }
 
     if (!prevEnabled) {
-      if (cues.length > 0) applyPassSettings(currentPassIdx);
-      else initForCurrentVideo();
+      if (cues.length > 0) {
+        applyPassSettings(currentPassIdx);
+        if (ttsSettings.geminiApiKey.trim()) scheduleTranslationBatches();
+        else if (cues.some(cueNeedsGeneratedTranslation)) generateBilingualCuesForDubbing(cues);
+      } else {
+        initForCurrentVideo();
+      }
       updateHud();
       return;
     }
+
+    if (geminiKeyChanged && !languagesChanged) scheduleTranslationBatches();
+    if (changes.ttsSettings && !languagesChanged) syncDubActivation(currentPassResult);
 
     if (settings.targetLang !== prevTarget) {
       if (usingSrt) {

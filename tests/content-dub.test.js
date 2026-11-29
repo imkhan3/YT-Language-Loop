@@ -193,6 +193,9 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
     setRuntimeHandler(handler) { runtimeHandler = handler; },
     changeTts(value) { storageListener({ ttsSettings: { newValue: value } }, "local"); },
     changeSettings(value) { storageListener({ settings: { newValue: value } }, "local"); },
+    changeBoth(settings, tts) {
+      storageListener({ settings: { newValue: settings }, ttsSettings: { newValue: tts } }, "local");
+    },
     decoderRate: () => decoderRate
   };
 }
@@ -398,6 +401,20 @@ test("dub synthesis requests use the effective per-language voice", async () => 
   await h.message({ type: "YTLL_TTS_CACHE_CLEARED" });
   const request = h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH");
   assert.equal(request.voice, "en-US-AndrewNeural");
+});
+
+test("combined language and TTS changes do not prefetch old captions", () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes, sourceLang: "en", targetLang: "ar" },
+    { dubMode: "force", azureKey: "key" },
+    [{ start: 0, end: 2, sourceText: "old source", targetText: "old target" }]);
+  h.hooks.setPass(1);
+  h.changeBoth(
+    { playbacks: passes, sourceLang: "ar", targetLang: "en" },
+    { dubMode: "force", azureKey: "key", geminiApiKey: "key", azureVoice: "en-US-AndrewNeural" }
+  );
+  assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), false);
+  assert.equal(h.sent.some(message => message.type === "YTLL_TRANSLATE_BATCH"), false);
 });
 
 test("clearing audio cache revokes in-memory audio and restarts prefetch", async () => {
