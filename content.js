@@ -53,6 +53,7 @@
   let loopActive = true;
   let programmaticSeekTarget = null;
   let transitionInProgress = false;
+  let transitionMutingVideo = false;
   let ignoreManualSeekUntil = 0;
   let manualSeeking = false;
   let lastTickTime = null;
@@ -1021,7 +1022,8 @@
     if (active) {
       if (!video) return;
       if (!dubMuteActive) {
-        videoMutedBeforeDub = userMutedOverride === null ? video.muted : userMutedOverride;
+        if (userMutedOverride !== null) videoMutedBeforeDub = userMutedOverride;
+        else if (!transitionMutingVideo) videoMutedBeforeDub = video.muted;
         dubMutedVideo = video;
       }
       dubMuteActive = true;
@@ -1033,6 +1035,7 @@
     if (dubMuteActive && mutedVideo) {
       dubMuteActive = false;
       mutedVideo.muted = videoMutedBeforeDub;
+      if (video && video !== mutedVideo && !videoMutedBeforeDub) video.muted = false;
       dubMutedVideo = null;
     } else {
       dubMuteActive = false;
@@ -2118,10 +2121,15 @@
     const subLang = subMode === "source" ? settings.sourceLang : settings.targetLang;
     const caps = lastKnownCaps?.videoId === currentVideoId ? lastKnownCaps.caps : null;
     const aiDubAudio = willAiDubHandlePass(passIdx, caps);
+    if (!dubMuteActive && !transitionMutingVideo && userMutedOverride === null) {
+      videoMutedBeforeDub = video.muted;
+    }
+    const unmutePlayer = !aiDubAudio && !(userMutedOverride ?? videoMutedBeforeDub);
     const passConfig = {
       videoId: currentVideoId,
-      audioLang: aiDubAudio && lastAppliedPassConfig?.videoId === currentVideoId
-        ? lastAppliedPassConfig.audioLang
+      audioLang: aiDubAudio
+        ? (lastAppliedPassConfig?.videoId === currentVideoId
+          ? lastAppliedPassConfig.audioLang : settings.sourceLang)
         : cfg.audioLang,
       subMode: customOverlay ? "__custom__" : subMode,
       subLang: customOverlay ? "__custom__" : subLang,
@@ -2132,6 +2140,7 @@
       lastKnownCaps?.videoId === currentVideoId &&
       lastAppliedPassResult &&
       lastAppliedPassConfig &&
+      !(dubMuteActive && unmutePlayer) &&
       Object.keys(passConfig).every(key => passConfig[key] === lastAppliedPassConfig[key])
     ) {
       currentPassResult = lastAppliedPassResult;
@@ -2145,6 +2154,9 @@
 
     currentPassResult = null;
     lastAppliedPassConfig = null;
+    if (cfg.audioMode !== "target" && dubMuteActive) {
+      setDubMuteActive(false, video, userMutedOverride, false);
+    }
     const revision = passConfigRevision;
     passRequestsInFlight++;
     let res;
@@ -2155,7 +2167,8 @@
         subLang,
         useCustomSubs: passConfig.useCustomSubs,
         targetLang: settings.targetLang,
-        sourceLang: settings.sourceLang
+        sourceLang: settings.sourceLang,
+        unmutePlayer
       });
     } finally {
       passRequestsInFlight--;
@@ -2247,6 +2260,7 @@
       scheduleTranslationBatches();
       ensureDubPrefetchForCurrentBlock();
 
+      transitionMutingVideo = true;
       if (video) video.muted = true;
       const blk = blocks[currentBlockIdx];
       if (blk && getPassConfig(currentPassIdx).audioMode === "target" && shouldPrefetchAiDub()) {
@@ -2267,7 +2281,11 @@
         }
       }
     } finally {
-      if (video) video.muted = dubMuteActive ? true : userMuted;
+      if (dubMuteActive && !shouldUseAiDub()) {
+        setDubMuteActive(false, video, userMuted, false);
+      }
+      if (video) video.muted = shouldUseAiDub() ? true : userMuted;
+      transitionMutingVideo = false;
       programmaticSeekTarget = null;
       ignoreManualSeekUntil = Date.now() + 300;
       lastProgrammaticSeekTo = seekTarget === null ? null : Math.max(0, seekTarget);
@@ -2282,9 +2300,13 @@
         const playPromise = video.play();
         if (shouldUseAiDub()) syncDubPlayback(video);
         Promise.resolve(playPromise).then(() => {
-          if (requestId === passSettingsRequestId && getVideoElement() === video &&
-              !video.paused && !startingDubCueKey && !loadedDubCueKey && shouldUseAiDub()) {
-            syncDubPlayback(video);
+          if (requestId === passSettingsRequestId && getVideoElement() === video) {
+            if (!dubMuteActive && !userMuted && video.muted) {
+              video.muted = false;
+            }
+            if (!video.paused && !startingDubCueKey && !loadedDubCueKey && shouldUseAiDub()) {
+              syncDubPlayback(video);
+            }
           }
         }).catch(error => {
           if (requestId === passSettingsRequestId && getVideoElement() === video) {
@@ -3179,9 +3201,11 @@
     if (!video) return;
     if (dubMuteActive && dubMutedVideo !== video) {
       if (dubMutedVideo) dubMutedVideo.muted = videoMutedBeforeDub;
-      videoMutedBeforeDub = video.muted;
+      if (!transitionMutingVideo) videoMutedBeforeDub = video.muted;
       dubMutedVideo = video;
       video.muted = true;
+    } else if (!dubMuteActive && !transitionMutingVideo) {
+      videoMutedBeforeDub = video.muted;
     }
     if (video.dataset.ytllAttached) return;
     programmaticSeekTarget = null;
@@ -3201,6 +3225,8 @@
       if (dubMuteActive && !video.muted) {
         videoMutedBeforeDub = false;
         video.muted = true;
+      } else if (!dubMuteActive && !transitionMutingVideo) {
+        videoMutedBeforeDub = video.muted;
       }
       if (dubMuteActive) dubAudio.volume = video.volume;
     });

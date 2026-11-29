@@ -540,6 +540,14 @@ function formatSrtTime(ms) {
       const subRes = payload.useCustomSubs
         ? setSubtitleLanguage("off", "")
         : setSubtitleLanguage(payload.subMode, payload.subLang);
+      if (payload.unmutePlayer === true) {
+        try {
+          const player = getPlayer();
+          if (player?.isMuted?.()) player.unMute?.();
+        } catch (error) {
+          console.warn("[YT Lang Loop] Could not unmute the player:", error);
+        }
+      }
       const caps = getCapabilities(payload.targetLang, payload.sourceLang);
       result = { audioRes, subRes, caps };
     } else if (action === "GET_CAPABILITIES") {

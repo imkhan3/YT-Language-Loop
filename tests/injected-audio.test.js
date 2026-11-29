@@ -6,6 +6,7 @@ const vm = require("node:vm");
 
 function createHarness(player, fetch = async () => ({ ok: true, text: async () => "{}" })) {
   let retries = 0;
+  let messageListener;
   const messages = [];
   const window = {
     location: {
@@ -14,7 +15,7 @@ function createHarness(player, fetch = async () => ({ ok: true, text: async () =
       host: "www.youtube.com"
     },
     fetch,
-    addEventListener() {},
+    addEventListener(type, listener) { if (type === "message") messageListener = listener; },
     postMessage(message) { messages.push(message); }
   };
   class XMLHttpRequest {}
@@ -35,8 +36,34 @@ function createHarness(player, fetch = async () => ({ ok: true, text: async () =
       };
     })();`);
   vm.runInNewContext(source, context);
-  return { ...context.testHooks, window, messages, retries: () => retries };
+  return {
+    ...context.testHooks, window, messages, retries: () => retries,
+    applyPass(payload) {
+      return messageListener({ source: window, data: {
+        source: "yt-lang-loop-content", id: 1, action: "APPLY_PASS", payload
+      } });
+    }
+  };
 }
+
+test("APPLY_PASS unmutes the player only when requested and muted", async () => {
+  let muted = true;
+  let unmutes = 0;
+  const h = createHarness({
+    getAvailableAudioTracks: () => [{ id: "ar" }, { id: "en" }],
+    getAudioTrack: () => ({ id: "ar" }),
+    setOption() {},
+    isMuted: () => muted,
+    unMute() { unmutes++; muted = false; }
+  });
+  const payload = { audioLang: "ar", subMode: "off", sourceLang: "ar", targetLang: "en" };
+  await h.applyPass({ ...payload, unmutePlayer: false });
+  assert.equal(unmutes, 0);
+  await h.applyPass({ ...payload, unmutePlayer: true });
+  assert.equal(unmutes, 1);
+  await h.applyPass({ ...payload, unmutePlayer: true });
+  assert.equal(unmutes, 1);
+});
 
 test("does not retry when available tracks do not include the requested language", async () => {
   let calls = 0;

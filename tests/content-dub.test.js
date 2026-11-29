@@ -24,7 +24,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
   let nextTimer = 0;
   let time = 0;
   const videoListeners = new Map();
-  const video = {
+  let video = {
     dataset: {}, paused: true, muted: false, playbackRate: 1, volume: 1,
     pauseCount: 0, playCount: 0, seekWasPaused: null,
     get currentTime() { return time; },
@@ -180,7 +180,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
           storeDubCueAudio({ key, cueIdx: index, videoId: currentVideoId, generation: dubCacheGeneration }, "", "audio/wav");
         },
         shouldPrefetchAiDub, shouldUseAiDub, ensureDubPrefetchForCurrentBlock,
-        syncDubActivation, stopDubPlayback,
+        syncDubActivation, setDubMuteActive, attachVideoListeners, stopDubPlayback,
         applyPassSettings, runTransition, generateBilingualCuesForDubbing,
         buildBlocks, unlockDubAudio, findBatchSilences, splitBatchAudio,
         findDubCueIndexForTime, initForCurrentVideo,
@@ -188,6 +188,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
         desired() { return Array.from(dubDesiredCueKeys); },
         currentResult() { return currentPassResult; },
         currentPass() { return currentPassIdx; },
+        savedMute() { return videoMutedBeforeDub; },
         activeCue() { return activeDubCueIdx; },
         boostActive() { return deadAirBoostActive; }
       };
@@ -198,6 +199,8 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
     intervalCount() { return intervals.size; },
     tick() { for (const callback of [...intervals.values()]) callback(); },
     advanceTo(value) { time = value; },
+    volumeChange() { videoListeners.get("volumechange")?.(); },
+    replaceVideo(replacement) { video = replacement; },
     message(message) { return messageListener(message); },
     setPageHandler(handler) { pageHandler = handler; },
     setRuntimeHandler(handler) { runtimeHandler = handler; },
@@ -712,6 +715,129 @@ test("reuses matching applied pass configuration, but invalidates it on settings
   h.changeTts({ dubMode: "off" });
   await h.hooks.applyPassSettings(2);
   assert.equal(h.sent.filter(message => message.action === "APPLY_PASS").length, 3);
+});
+
+test("first AI dub pass keeps the source track and restores native audio after mobile play remutes", async () => {
+  const h = createHarness();
+  h.window.location.href = "https://m.youtube.com/watch?v=video1";
+  const playbacks = [
+    { audio: "target", subtitles: "target", speed: 1 },
+    { audio: "source", subtitles: "target", speed: 1 }
+  ];
+  h.hooks.setup({ sourceLang: "ar", targetLang: "en", playbacks, numPlaybacks: 2 },
+    { dubMode: "force", azureKey: "key" }, []);
+  let mutedAfterPlayerUnmute;
+  h.setPageHandler(async payload => {
+    if (payload.unmutePlayer) {
+      h.video.muted = false;
+      h.volumeChange();
+      mutedAfterPlayerUnmute = h.video.muted;
+    }
+    return {
+      audioRes: { ok: true, unchanged: true }, subRes: { ok: true },
+      caps: { audioTrackCount: 2, hasTargetAudio: true }
+    };
+  });
+  h.hooks.attachVideoListeners();
+  await h.hooks.applyPassSettings(0);
+  assert.equal(h.sent.find(message => message.action === "APPLY_PASS").payload.audioLang, "ar");
+  assert.equal(h.video.muted, true);
+  h.video.paused = false;
+  h.video.play = () => Promise.resolve().then(() => {
+    h.video.paused = false;
+    h.video.muted = true;
+  });
+  await h.hooks.runTransition(0, 1, 0);
+  await new Promise(resolve => setImmediate(resolve));
+  const requests = h.sent.filter(message => message.action === "APPLY_PASS");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].payload.audioLang, "ar");
+  assert.equal(requests[1].payload.unmutePlayer, true);
+  assert.equal(mutedAfterPlayerUnmute, false);
+  assert.equal(h.video.muted, false);
+  assert.equal(h.hooks.savedMute(), false);
+});
+
+test("a TTS update during transition cannot save the temporary mute", async () => {
+  const h = createHarness();
+  h.hooks.setup({ sourceLang: "ar", targetLang: "en", playbacks: passes },
+    { dubMode: "force", azureKey: "key" }, [
+      { start: 0, end: 2, sourceText: "source", targetText: "target" }
+    ]);
+  h.setPageHandler(async () => ({
+    audioRes: { ok: true, unchanged: true }, subRes: { ok: true },
+    caps: { audioTrackCount: 2, hasTargetAudio: true }
+  }));
+  h.hooks.attachVideoListeners();
+  await h.hooks.applyPassSettings(0);
+  h.video.paused = false;
+  const transition = h.hooks.runTransition(0, 1, 0);
+  assert.equal(h.video.muted, true);
+  h.changeTts({ dubMode: "force", azureKey: "key", azureVoice: "en-US-AndrewNeural" });
+  assert.equal(h.hooks.savedMute(), false);
+  await transition;
+  await h.hooks.runTransition(0, 0, 0);
+  assert.equal(h.video.muted, false);
+  assert.equal(h.sent.filter(message => message.action === "APPLY_PASS").at(-1).payload.unmutePlayer, true);
+});
+
+test("native mute changes are remembered and replacement video is restored when the dub ends", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" }, []);
+  h.video.muted = true;
+  h.hooks.attachVideoListeners();
+  await h.hooks.applyPassSettings(0);
+  assert.equal(h.sent.find(message => message.action === "APPLY_PASS").payload.unmutePlayer, false);
+  h.video.muted = false;
+  h.volumeChange();
+  assert.equal(h.hooks.savedMute(), false);
+  h.hooks.setPass(1);
+  await h.hooks.applyPassSettings(1);
+  const replacement = { ...h.video, dataset: {}, muted: true };
+  h.replaceVideo(replacement);
+  h.hooks.setDubMuteActive(false, replacement, null, false);
+  assert.equal(h.video.muted, false);
+  assert.equal(replacement.muted, false);
+});
+
+test("a deliberately muted video stays muted when returning to native audio", async () => {
+  const h = createHarness();
+  const playbacks = [
+    { audio: "target", subtitles: "target", speed: 1 },
+    { audio: "source", subtitles: "source", speed: 1 }
+  ];
+  h.hooks.setup({ playbacks, numPlaybacks: 2 }, { dubMode: "force", azureKey: "key" }, []);
+  h.video.muted = true;
+  h.hooks.attachVideoListeners();
+  await h.hooks.applyPassSettings(0);
+  h.video.paused = false;
+  await h.hooks.runTransition(0, 1, 0);
+  const requests = h.sent.filter(message => message.action === "APPLY_PASS");
+  assert.equal(requests.length, 2);
+  assert.equal(requests.at(-1).payload.unmutePlayer, false);
+  assert.equal(h.video.muted, true);
+});
+
+test("attaching a replacement during a transition preserves the saved mute state", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" }, [
+    { start: 0, end: 2, sourceText: "source", targetText: "target" }
+  ]);
+  h.setPageHandler(async () => ({
+    audioRes: { ok: true, unchanged: true }, subRes: { ok: true },
+    caps: { audioTrackCount: 2, hasTargetAudio: true }
+  }));
+  h.hooks.attachVideoListeners();
+  await h.hooks.applyPassSettings(0);
+  const transition = h.hooks.runTransition(0, 1, 0);
+  h.changeTts({ dubMode: "force", azureKey: "key" });
+  const replacement = { ...h.video, dataset: {}, muted: true };
+  h.replaceVideo(replacement);
+  h.hooks.attachVideoListeners();
+  assert.equal(h.hooks.savedMute(), false);
+  await transition;
+  h.hooks.setDubMuteActive(false, replacement, null, false);
+  assert.equal(replacement.muted, false);
 });
 
 test("reuses the source track and custom overlay for both AI dub passes", async () => {
