@@ -3,6 +3,86 @@ const inFlight = new Map();
 const translationInFlight = new Map();
 let audioCacheGeneration = 0;
 const BATCH_SSML_BREAK = '<break time="1100ms"/>';
+const GEMINI_FALLBACK_MODELS = [
+  "gemini-3.1-flash-lite",
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash"
+];
+const GEMINI_MAX_ATTEMPTS_PER_MODEL = 3;
+
+class GeminiRequestError extends Error {
+  constructor(message, category) {
+    super(message);
+    this.category = category;
+  }
+}
+
+function getModelFallbackChain(configuredModel) {
+  const model = typeof configuredModel === "string" && configuredModel.trim()
+    ? configuredModel.trim()
+    : GEMINI_FALLBACK_MODELS[0];
+  const index = GEMINI_FALLBACK_MODELS.indexOf(model);
+  return index < 0 ? [model, ...GEMINI_FALLBACK_MODELS] : GEMINI_FALLBACK_MODELS.slice(index);
+}
+
+async function executeGeminiWithFallback(configuredModel, runForModel, options = {}) {
+  const models = getModelFallbackChain(configuredModel);
+  const wait = options.delay || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const tried = [];
+  let lastError;
+  for (const model of models) {
+    tried.push(model);
+    for (let attempt = 0; attempt < GEMINI_MAX_ATTEMPTS_PER_MODEL; attempt++) {
+      try {
+        const value = await runForModel(model);
+        return { value, usedModel: model, fallbackFrom: model === models[0] ? null : models[0] };
+      } catch (error) {
+        if (!(error instanceof GeminiRequestError) || error.category === "fatal") throw error;
+        lastError = error;
+        if (error.category === "unavailable") break;
+        if (attempt + 1 < GEMINI_MAX_ATTEMPTS_PER_MODEL) await wait(400 * (2 ** attempt));
+      }
+    }
+  }
+  throw new Error(`Gemini failed across ${tried.join(", ")} (${lastError.message})`);
+}
+
+async function fetchGemini(url, options) {
+  try {
+    return await fetch(url, options);
+  } catch (error) {
+    throw new GeminiRequestError(`Gemini network error: ${error?.message || String(error)}`, "retryable");
+  }
+}
+
+async function throwGeminiHttpError(response) {
+  let details;
+  try {
+    details = (await response.text()).trim().slice(0, 300);
+  } catch (error) {
+    throw new GeminiRequestError(`Gemini network error: ${error?.message || String(error)}`, "retryable");
+  }
+  const category = response.status === 404 || response.status === 410 ? "unavailable" :
+    response.status === 429 || (response.status >= 500 && response.status <= 599) ? "retryable" : "fatal";
+  throw new GeminiRequestError(`Gemini returned HTTP ${response.status}${details ? `: ${details}` : ""}`, category);
+}
+
+async function readGeminiJson(response) {
+  try {
+    return await response.json();
+  } catch (error) {
+    if (error?.name === "TypeError") {
+      throw new GeminiRequestError(`Gemini network error: ${error.message}`, "retryable");
+    }
+    throw error;
+  }
+}
+
+function cachedModelInfo(records, configuredModel) {
+  const models = new Set(records.map(record => record.usedModel || null));
+  const usedModel = models.size === 1 ? models.values().next().value : null;
+  return { usedModel, fallbackFrom: usedModel && usedModel !== configuredModel ? configuredModel : null };
+}
 
 async function createTranslationCacheKey(text, sourceLang, targetLang, model, contextSentences = []) {
   const normalized = normalizeText(text);
@@ -76,7 +156,7 @@ async function requestGeminiTranslation(text, sourceLang, targetLang, apiKey, mo
     text.trim();
 
   const modelName = encodeURIComponent(model.trim());
-  const response = await fetch(
+  const response = await fetchGemini(
     `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
     {
       method: "POST",
@@ -92,10 +172,9 @@ async function requestGeminiTranslation(text, sourceLang, targetLang, apiKey, mo
   );
 
   if (!response.ok) {
-    const details = (await response.text()).trim().slice(0, 300);
-    throw new Error(`Gemini returned HTTP ${response.status}${details ? `: ${details}` : ""}`);
+    await throwGeminiHttpError(response);
   }
-  return extractGeminiText(await response.json());
+  return extractGeminiText(await readGeminiJson(response));
 }
 
 function parseBatchTranslationJson(rawText) {
@@ -166,7 +245,7 @@ async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiK
         }
       };
     }
-    return fetch(url, {
+    return fetchGemini(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey.trim() },
       body: JSON.stringify({
@@ -181,11 +260,10 @@ async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiK
     response = await sendRequest(false);
   }
   if (!response.ok) {
-    const details = (await response.text()).trim().slice(0, 300);
-    throw new Error(`Gemini returned HTTP ${response.status}${details ? `: ${details}` : ""}`);
+    await throwGeminiHttpError(response);
   }
 
-  const rawText = extractGeminiText(await response.json());
+  const rawText = extractGeminiText(await readGeminiJson(response));
   return parseBatchTranslationJson(rawText);
 }
 
@@ -198,31 +276,29 @@ async function translateCached(text, sourceLang, targetLang, forceRefresh, conte
   if (!forceRefresh) {
     const cached = await YTLLTranslationCache.get(key);
     if (cached?.translatedText) {
-      return { ok: true, translatedText: cached.translatedText, cached: true };
+      return { ok: true, translatedText: cached.translatedText, cached: true, ...cachedModelInfo([cached], model) };
     }
   }
 
   if (translationInFlight.has(key)) {
-    const translatedText = await translationInFlight.get(key);
-    return { ok: true, translatedText, cached: false };
+    const result = await translationInFlight.get(key);
+    return { ok: true, translatedText: result.value, cached: false, usedModel: result.usedModel, fallbackFrom: result.fallbackFrom };
   }
 
   const translation = (async () => {
-    const translatedText = await requestGeminiTranslation(
-      text,
-      sourceLang,
-      targetLang,
-      settings.geminiApiKey,
+    const result = await executeGeminiWithFallback(
       model,
-      contextSentences
+      selectedModel => requestGeminiTranslation(
+        text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, contextSentences
+      )
     );
-    await YTLLTranslationCache.put({ key, translatedText, createdAt: Date.now() });
-    return translatedText;
+    await YTLLTranslationCache.put({ key, translatedText: result.value, usedModel: result.usedModel, createdAt: Date.now() });
+    return result;
   })();
   translationInFlight.set(key, translation);
   try {
-    const translatedText = await translation;
-    return { ok: true, translatedText, cached: false };
+    const result = await translation;
+    return { ok: true, translatedText: result.value, cached: false, usedModel: result.usedModel, fallbackFrom: result.fallbackFrom };
   } finally {
     translationInFlight.delete(key);
   }
@@ -234,11 +310,12 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
   validateGeminiSettings(settings.geminiApiKey, model);
 
   if (!Array.isArray(items) || items.length === 0) {
-    return { ok: true, translations: {}, cachedCount: 0, fetchedCount: 0 };
+    return { ok: true, translations: {}, cachedCount: 0, fetchedCount: 0, usedModel: null, fallbackFrom: null };
   }
 
   const translations = {};
   const uncached = [];
+  const matchedRecords = [];
   let cachedCount = 0;
 
   const validItems = [];
@@ -259,71 +336,64 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
     if (cachedRecords[i]?.translatedText) {
       translations[item.index] = cachedRecords[i].translatedText;
       cachedCount += 1;
+      matchedRecords.push(cachedRecords[i]);
     } else {
       uncached.push(item);
     }
   }
 
   if (uncached.length === 0) {
-    return { ok: true, translations, cachedCount, fetchedCount: 0 };
+    return { ok: true, translations, cachedCount, fetchedCount: 0, ...cachedModelInfo(matchedRecords, model) };
   }
 
   const batchKey = `batch::${uncached.map(item => item.key).join(",")}`;
   if (translationInFlight.has(batchKey)) {
     const shared = await translationInFlight.get(batchKey);
-    uncached.forEach((item, index) => { translations[item.index] = shared[index]; });
-    return { ok: true, translations, cachedCount, fetchedCount: 0 };
+    uncached.forEach((item, index) => { translations[item.index] = shared.value[index]; });
+    return { ok: true, translations, cachedCount, fetchedCount: 0, usedModel: shared.usedModel, fallbackFrom: shared.fallbackFrom };
   }
 
   const batchJob = (async () => {
-    let batchResults;
-    if (uncached.length === 1) {
-      const single = uncached[0];
-      const translatedText = await requestGeminiTranslation(
-        single.text,
-        sourceLang,
-        targetLang,
-        settings.geminiApiKey,
-        model,
-        single.prevContext
-      );
-      batchResults = [translatedText];
-    } else {
-      const byId = await requestGeminiBatchTranslation(
-        uncached,
-        sourceLang,
-        targetLang,
-        settings.geminiApiKey,
-        model
-      );
-      batchResults = await Promise.all(uncached.map((item, index) =>
+    const result = await executeGeminiWithFallback(model, async selectedModel => {
+      if (uncached.length === 1) {
+        const single = uncached[0];
+        return [await requestGeminiTranslation(
+          single.text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, single.prevContext
+        )];
+      }
+      const byId = await requestGeminiBatchTranslation(uncached, sourceLang, targetLang, settings.geminiApiKey, selectedModel);
+      const results = await Promise.allSettled(uncached.map((item, index) =>
         byId.get(index) || requestGeminiTranslation(
-          item.text,
-          sourceLang,
-          targetLang,
-          settings.geminiApiKey,
-          model,
-          item.prevContext
+          item.text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, item.prevContext
         )
       ));
-    }
+      const errors = results.filter(result => result.status === "rejected").map(result => result.reason);
+      if (errors.length > 0) {
+        throw errors.find(error => !(error instanceof GeminiRequestError) || error.category === "fatal") ||
+          errors.find(error => error.category === "unavailable") || errors[0];
+      }
+      return results.map(result => result.value);
+    });
     await YTLLTranslationCache.putTranslationBatch(uncached.map((item, index) => ({
       key: item.key,
-      translatedText: batchResults[index],
+      translatedText: result.value[index],
+      usedModel: result.usedModel,
       createdAt: Date.now()
     })));
-    return batchResults;
+    return result;
   })();
 
   translationInFlight.set(batchKey, batchJob);
   try {
-    const batchResults = await batchJob;
-    uncached.forEach((item, index) => { translations[item.index] = batchResults[index]; });
+    const result = await batchJob;
+    uncached.forEach((item, index) => { translations[item.index] = result.value[index]; });
     return {
       ok: true,
       translations,
       cachedCount,
-      fetchedCount: uncached.length
+      fetchedCount: uncached.length,
+      usedModel: result.usedModel,
+      fallbackFrom: result.fallbackFrom
     };
   } finally {
     translationInFlight.delete(batchKey);
@@ -712,14 +782,14 @@ browser.runtime.onMessage.addListener(async message => {
       const model = typeof message.geminiModel === "string"
         ? message.geminiModel
         : (await getTranslationSettings()).geminiModel;
-      const translatedText = await requestGeminiTranslation(
-        "Hello, this is a translation test.",
-        "English",
-        "Arabic",
-        apiKey,
-        model
+      validateGeminiSettings(apiKey, model);
+      const result = await executeGeminiWithFallback(
+        model,
+        selectedModel => requestGeminiTranslation(
+          "Hello, this is a translation test.", "English", "Arabic", apiKey, selectedModel
+        )
       );
-      return { ok: true, translatedText };
+      return { ok: true, translatedText: result.value, usedModel: result.usedModel, fallbackFrom: result.fallbackFrom };
     }
     if (
       message.type === "YTLL_TRANSLATION_CLEAR_CACHE" ||

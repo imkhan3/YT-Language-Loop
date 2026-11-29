@@ -4,7 +4,35 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function createHarness() {
+class PlayerElement {
+  constructor() {
+    this.children = [];
+    this.listeners = {};
+    this.isConnected = false;
+    this.parentElement = null;
+    const classes = new Set();
+    this.classList = {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+      toggle(name, force) {
+        const enabled = force === undefined ? !classes.has(name) : force;
+        if (enabled) classes.add(name); else classes.delete(name);
+        return enabled;
+      }
+    };
+  }
+  appendChild(child) {
+    child.parentElement = this;
+    child.isConnected = true;
+    this.children.push(child);
+  }
+  addEventListener(type, fn) { this.listeners[type] = fn; }
+  setAttribute(name, value) { this[name] = value; }
+  dispatch(type) { return this.listeners[type]?.({ stopPropagation() {}, preventDefault() {} }); }
+}
+
+function createHarness(options = {}) {
   const updates = [];
   const cacheWrites = [];
   const pageRequests = [];
@@ -37,6 +65,7 @@ function createHarness() {
     addEventListener(type, listener) {
       if (type === "message") windowMessageListener = listener;
     },
+    matchMedia() { return { matches: Boolean(options.mobile) }; },
     postMessage(message) {
       pageRequests.push(message);
       if (message.action === "FETCH_SOURCE_EVENTS" && fetchCaptions) {
@@ -52,12 +81,15 @@ function createHarness() {
       }
     }
   };
+  const player = options.player ? new PlayerElement() : null;
+  const documentElement = new PlayerElement();
   const document = {
     readyState: "loading",
     head: { appendChild() {} },
-    createElement() { return {}; },
+    documentElement,
+    createElement() { return options.player ? new PlayerElement() : {}; },
     addEventListener() {},
-    getElementById() { return null; },
+    getElementById(id) { return id === "movie_player" ? player : null; },
     querySelector() { return video; }
   };
   const browser = {
@@ -112,6 +144,7 @@ function createHarness() {
           scheduleTranslationBatches();
         },
         setTranslationKey(key) { ttsSettings.geminiApiKey = key; },
+        setDubEnabled() { ttsSettings.dubMode = "force"; ttsSettings.azureKey = "key"; },
         setEnabled(enabled) { settings.enabled = enabled; },
         allowCache() { videoCacheSuppressed = false; },
         fetchCaptions(maxAttempts) {
@@ -123,6 +156,9 @@ function createHarness() {
           return saveVideoCache();
         },
         initForCurrentVideo,
+        scheduleTranslationBatches, ensureDubPrefetchForCurrentBlock,
+        failedBatches() { return Array.from(translationFailedBatches); },
+        showDubFeedback,
         reloadGeneratedCaptions,
         reloadCaptionsForCurrentVideo,
         parseSrt, segmentRawEvents, renderCustomSubtitle,
@@ -146,6 +182,8 @@ function createHarness() {
     pageRequests,
     video,
     window,
+    player,
+    documentElement,
     capture(payload) {
       return windowMessageListener({ source: window, data: {
         source: "yt-lang-loop-page", type: "TIMEDTEXT_CAPTURED", payload
@@ -156,6 +194,7 @@ function createHarness() {
     setFetchCaptions(fn) { fetchCaptions = fn; },
     setCachedVideo(value) { cachedVideo = value; },
     changeSettings(value) { storageListener({ settings: { newValue: value } }, "local"); },
+    changeTts(value) { storageListener({ ttsSettings: { newValue: value } }, "local"); },
     setStored(value) { stored = value; }
   };
 }
@@ -327,6 +366,7 @@ test("publishes and returns transcript snapshots, including empty navigation sta
   const expected = {
     ok: true, videoId: "video1", sourceLang: "en", targetLang: "ar",
     subtitlesPerLoop: 5, currentBlockIdx: 0, activeCueIdx: 1, translatedCount: 1,
+    translationError: "", translationNotice: "", captionLoadError: "", dubError: "",
     cues: sampleCues.map((cue, index) => ({ index, ...cue }))
   };
   assert.deepEqual(plain(await h.message({ type: "YTLL_GET_TRANSCRIPT" })), expected);
@@ -360,6 +400,115 @@ test("streams translation results and ignores stale batches", async () => {
   finishTranslation({ ok: true, translations: { 1: "stale" } });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(h.updates.length, updateCount);
+});
+
+test("failed translation is not repeatedly queued and retry restores mobile feedback", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  let requests = 0;
+  h.setTranslate(async () => {
+    requests++;
+    return requests === 1
+      ? { ok: false, reason: "Gemini HTTP 503" }
+      : { ok: true, translations: { 0: "translated" }, usedModel: "fallback", fallbackFrom: "primary" };
+  });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "" }]);
+  h.hooks.setDubEnabled();
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plain(h.hooks.failedBatches()), [0]);
+  for (let i = 0; i < 10; i++) {
+    h.hooks.scheduleTranslationBatches();
+    h.hooks.ensureDubPrefetchForCurrentBlock();
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
+  const transcript = await h.message({ type: "YTLL_GET_TRANSCRIPT" });
+  assert.equal(transcript.translationError, "Gemini HTTP 503");
+  assert.equal((await h.message({ type: "YTLL_GET_VIDEO_STATUS" })).translationError, "Gemini HTTP 503");
+  const alert = h.player.children.find(child => child.id === "yt-lang-loop-alert");
+  const hud = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  assert.equal(alert.hidden, false);
+  assert.equal(alert.children[0].textContent, "Gemini HTTP 503");
+  assert.equal(hud.classList.contains("ytll-hud-error"), true);
+  assert.equal(hud.children[0].textContent, "Loop !");
+  alert.children[2].dispatch("click");
+  h.hooks.scheduleTranslationBatches();
+  assert.equal(alert.hidden, true);
+  assert.equal(hud.children[0].textContent, "Loop !");
+
+  assert.equal((await h.message({ type: "YTLL_RETRY_TRANSLATION" })).ok, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 2);
+  assert.deepEqual(plain(h.hooks.failedBatches()), []);
+  const updated = await h.message({ type: "YTLL_GET_TRANSCRIPT" });
+  assert.equal(updated.translationError, "");
+  assert.equal(updated.translationNotice, "Using fallback (primary unavailable)");
+  assert.equal(updated.cues[0].targetText, "translated");
+  assert.equal(hud.children[0].textContent, "Loop");
+  assert.equal(alert.hidden, false);
+  assert.equal(alert.children[0].textContent, updated.translationNotice);
+});
+
+test("incomplete responses stay failed until Gemini settings change and stale failures are ignored", async () => {
+  const h = createHarness();
+  let requests = 0;
+  let rejectOld;
+  h.setTranslate(() => {
+    requests++;
+    if (requests === 1) return Promise.resolve({ ok: true, translations: {} });
+    if (requests === 2) return new Promise((resolve, reject) => { rejectOld = reject; });
+    return Promise.resolve({ ok: true, translations: { 0: "done" } });
+  });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "" }]);
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).translationError, /incomplete/);
+  h.hooks.scheduleTranslationBatches();
+  assert.equal(requests, 1);
+  h.changeTts({ geminiApiKey: "test-key", geminiModel: "new-model" });
+  assert.equal(requests, 2);
+  h.changeTts({ geminiApiKey: "new-key", geminiModel: "new-model" });
+  rejectOld(new Error("stale failure"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 3);
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).translationError, "");
+  assert.deepEqual(plain(h.hooks.failedBatches()), []);
+});
+
+test("language changes and caption reload clear translation failures", async () => {
+  const h = createHarness();
+  h.setTranslate(async () => ({ ok: false, reason: "translation failed" }));
+  const cue = { start: 0, end: 2, sourceText: "hello", targetText: "" };
+  h.hooks.seed("video1", [cue]);
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plain(h.hooks.failedBatches()), [0]);
+  h.changeSettings({ enabled: false, sourceLang: "ar", targetLang: "en" });
+  assert.deepEqual(plain(h.hooks.failedBatches()), []);
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).translationError, "");
+
+  h.hooks.seed("video1", [cue]);
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plain(h.hooks.failedBatches()), [0]);
+  h.setFetchCaptions(async () => ({ ok: false, reason: "Captions unavailable" }));
+  await h.message({ type: "YTLL_RELOAD_CAPTIONS" });
+  assert.deepEqual(plain(h.hooks.failedBatches()), []);
+  const transcript = await h.message({ type: "YTLL_GET_TRANSCRIPT" });
+  assert.equal(transcript.translationError, "");
+  assert.equal(transcript.captionLoadError, "Captions unavailable");
+});
+
+test("dub errors are published persistently and cleared when credentials change", async () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.showDubFeedback("Audio unavailable", true);
+  assert.equal(h.updates.at(-1).dubError, "AI Dub: Audio unavailable");
+  const alert = h.player.children.find(child => child.id === "yt-lang-loop-alert");
+  assert.equal(alert.children[0].textContent, "AI Dub: Audio unavailable");
+  h.changeTts({ azureKey: "new-key" });
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).dubError, "");
 });
 
 test("seeks through block transitions and rejects invalid requests", async () => {

@@ -42,6 +42,7 @@ function createHarness(initialStored = {}, initialize = false) {
   let onMessage;
   let timer = null;
   let onGetTranscript = async () => ({ ok: true, videoId: "", cues: [] });
+  let onGetVideoStatus = async () => ({ ok: true, stored: false });
   const document = {
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, new Element());
@@ -75,7 +76,7 @@ function createHarness(initialStored = {}, initialize = false) {
       async sendMessage(id, message) {
         sent.push({ id, ...message });
         if (message.type === "YTLL_GET_TRANSCRIPT") return onGetTranscript();
-        if (message.type === "YTLL_GET_VIDEO_STATUS") return { ok: true, stored: false };
+        if (message.type === "YTLL_GET_VIDEO_STATUS") return onGetVideoStatus();
         return { ok: true };
       }
     }
@@ -94,7 +95,7 @@ function createHarness(initialStored = {}, initialize = false) {
   const source = fs.readFileSync(path.join(__dirname, "..", "popup.js"), "utf8")
     .replace(/init\(\);\s*$/, `
       globalThis.testHooks = {
-        bindEvents, renderTranscript, refreshTranscript, init,
+        bindEvents, renderTranscript, refreshTranscript, refreshVideoCacheStatus, init,
         setTab(id) { activeTabId = id; }
       };
     `);
@@ -109,6 +110,7 @@ function createHarness(initialStored = {}, initialize = false) {
     writes,
     message: (payload, tabId) => onMessage(payload, { tab: { id: tabId } }),
     setGetTranscript(fn) { onGetTranscript = fn; },
+    setGetVideoStatus(fn) { onGetVideoStatus = fn; },
     hasTimer: () => timer !== null
   };
 }
@@ -158,6 +160,41 @@ test("transcript source direction follows its language, including on updates", (
   h.hooks.renderTranscript(data);
   assert.equal(item.children[1].dir, "auto");
   assert.equal(item.children[2].dir, "rtl");
+});
+
+test("translation errors remain visible for empty transcripts, can be dismissed, and can be retried", async () => {
+  const h = createHarness();
+  const data = { ...payload(), cues: [], translatedCount: 0, translationError: "Gemini HTTP 503" };
+  h.hooks.renderTranscript(data);
+  const feedback = h.element("transcriptFeedback");
+  assert.equal(feedback.hidden, false);
+  assert.equal(feedback.children[0].className, "transcript-error");
+  assert.equal(feedback.children[0].children[0].textContent, "Gemini HTTP 503");
+  assert.ok(descendantText(h.element("transcriptList")).includes("No captions loaded for this video."));
+  feedback.children[0].children[2].dispatch("click");
+  assert.equal(feedback.hidden, true);
+  h.hooks.renderTranscript(data);
+  assert.equal(feedback.hidden, true);
+  h.hooks.renderTranscript({ ...data, translationError: "New failure" });
+  assert.equal(feedback.hidden, false);
+  await feedback.children[0].children[1].dispatch("click");
+  assert.ok(h.sent.some(message => message.id === 7 && message.type === "YTLL_RETRY_TRANSLATION"));
+  assert.ok(h.sent.some(message => message.type === "YTLL_GET_TRANSCRIPT"));
+  assert.ok(h.sent.some(message => message.type === "YTLL_GET_VIDEO_STATUS"));
+});
+
+test("fallback notices and cache status expose translation and caption feedback", async () => {
+  const h = createHarness();
+  h.hooks.renderTranscript({ ...payload(), captionLoadError: "Source missing", translationNotice: "Using fallback" });
+  const feedback = h.element("transcriptFeedback");
+  assert.equal(feedback.children[0].children[0].textContent, "Source missing");
+  assert.equal(feedback.children[1].className, "transcript-notice");
+  assert.equal(feedback.children[1].children[0].textContent, "Using fallback");
+  await feedback.children[0].children[1].dispatch("click");
+  assert.ok(h.sent.some(message => message.type === "YTLL_RELOAD_CAPTIONS"));
+  h.setGetVideoStatus(async () => ({ ok: true, stored: false, translationError: "Gemini HTTP 503" }));
+  await h.hooks.refreshVideoCacheStatus();
+  assert.match(h.element("videoCacheStatus").textContent, /Gemini HTTP 503/);
 });
 
 test("switching target languages restores saved preset and custom voices", async () => {

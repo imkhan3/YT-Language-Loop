@@ -244,6 +244,7 @@
         store.put({
           key: record.key,
           translatedText: record.translatedText,
+          ...(typeof record.usedModel === "string" ? { usedModel: record.usedModel } : {}),
           createdAt: record.createdAt || now,
           lastAccessedAt: now
         });

@@ -172,6 +172,33 @@ main.disabled {
   margin-top: 10px;
 }
 
+#transcriptFeedback:not([hidden]) {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.transcript-error,
+.transcript-notice {
+  padding: 8px;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.transcript-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #fce8e6;
+  color: #7a1c14;
+}
+
+.transcript-notice {
+  background: #e8f1ff;
+  color: #17456d;
+}
+
 .transcript-empty {
   color: var(--muted);
   line-height: 1.4;

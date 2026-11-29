@@ -124,3 +124,53 @@ test("connection failures are retried, connections are reused, and fresh reads s
   await cache.YTLLTranslationCache.get("key");
   assert.equal(opens, 4);
 });
+
+test("translation cache persists the model that produced a fallback result", async () => {
+  const records = new Map();
+  const indexedDB = {
+    open() {
+      const request = {};
+      setImmediate(() => {
+        request.result = {
+          transaction() {
+            const transaction = {
+              objectStore() {
+                return {
+                  put(record) { records.set(record.key, structuredClone(record)); },
+                  count() {
+                    const count = {};
+                    setImmediate(() => {
+                      count.result = records.size;
+                      count.onsuccess();
+                      setImmediate(() => transaction.oncomplete());
+                    });
+                    return count;
+                  },
+                  get(key) {
+                    const get = {};
+                    setImmediate(() => {
+                      get.result = records.get(key);
+                      get.onsuccess();
+                      setImmediate(() => transaction.oncomplete());
+                    });
+                    return get;
+                  }
+                };
+              }
+            };
+            return transaction;
+          }
+        };
+        request.onsuccess();
+      });
+      return request;
+    }
+  };
+  const cache = loadCache(indexedDB);
+  await cache.YTLLTranslationCache.put({
+    key: "key", translatedText: "translated", usedModel: "gemini-3.5-flash-lite"
+  });
+  const result = await cache.YTLLTranslationCache.get("key");
+  assert.equal(result.translatedText, "translated");
+  assert.equal(result.usedModel, "gemini-3.5-flash-lite");
+});

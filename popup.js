@@ -51,6 +51,8 @@ let transcriptVideoId = "";
 let transcriptCues = [];
 let transcriptItems = [];
 let transcriptActiveCueIdx = -1;
+let transcriptFeedbackSignature = "";
+let dismissedTranscriptFeedback = new Set();
 let lastTranscriptInteraction = 0;
 let scrollToActiveOnNextTranscript = false;
 let videoCacheStatusRequest = 0;
@@ -70,6 +72,7 @@ const els = {
   videoCacheStatus: document.getElementById("videoCacheStatus"),
   transcriptCard: document.getElementById("transcriptCard"),
   transcriptProgress: document.getElementById("transcriptProgress"),
+  transcriptFeedback: document.getElementById("transcriptFeedback"),
   transcriptList: document.getElementById("transcriptList"),
   dubMode: document.getElementById("dubMode"),
   geminiApiKey: document.getElementById("geminiApiKey"),
@@ -287,6 +290,71 @@ function showTranscriptEmpty(message) {
   els.transcriptList.replaceChildren(empty);
 }
 
+async function retryTranscriptAction(type) {
+  if (activeTabId === null) {
+    showStatus("Open a YouTube video to retry.", true);
+    return;
+  }
+  try {
+    const result = await browser.tabs.sendMessage(activeTabId, { type });
+    if (!result?.ok) throw new Error(result?.reason || "Retry failed.");
+    await Promise.all([refreshTranscript(), refreshVideoCacheStatus()]);
+  } catch (error) {
+    console.error("Failed to retry:", error);
+    showStatus(`Retry failed: ${error.message}`, true);
+  }
+}
+
+function renderTranscriptFeedback(payload) {
+  const entries = [
+    { type: "translation", text: payload.translationError, retry: "YTLL_RETRY_TRANSLATION" },
+    { type: "caption", text: payload.captionLoadError, retry: "YTLL_RELOAD_CAPTIONS" },
+    { type: "dub", text: payload.dubError, retry: "YTLL_RETRY_DUB" },
+    { type: "notice", text: payload.translationNotice }
+  ].filter(entry => typeof entry.text === "string" && entry.text);
+  const keys = new Set(entries.map(entry => `${payload.videoId}:${entry.type}:${entry.text}`));
+  dismissedTranscriptFeedback = new Set([...dismissedTranscriptFeedback].filter(key => keys.has(key)));
+  const signature = JSON.stringify([payload.videoId, entries, [...dismissedTranscriptFeedback]]);
+  if (signature === transcriptFeedbackSignature) return;
+  transcriptFeedbackSignature = signature;
+  const visible = entries.filter(entry => !dismissedTranscriptFeedback.has(`${payload.videoId}:${entry.type}:${entry.text}`));
+  const nodes = visible.map(entry => {
+    const item = document.createElement("div");
+    item.className = entry.type === "notice" ? "transcript-notice" : "transcript-error";
+    const text = document.createElement("span");
+    text.textContent = entry.text;
+    item.appendChild(text);
+    if (entry.retry) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "btn-secondary";
+      retry.textContent = "Retry";
+      retry.addEventListener("click", async () => {
+        retry.disabled = true;
+        try {
+          await retryTranscriptAction(entry.retry);
+        } finally {
+          retry.disabled = false;
+        }
+      });
+      item.appendChild(retry);
+    }
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "btn-secondary";
+    dismiss.textContent = "×";
+    dismiss.setAttribute("aria-label", "Dismiss message");
+    dismiss.addEventListener("click", () => {
+      dismissedTranscriptFeedback.add(`${payload.videoId}:${entry.type}:${entry.text}`);
+      renderTranscriptFeedback(payload);
+    });
+    item.appendChild(dismiss);
+    return item;
+  });
+  els.transcriptFeedback.replaceChildren(...nodes);
+  els.transcriptFeedback.hidden = nodes.length === 0;
+}
+
 async function seekToTranscriptCue(index) {
   const cue = transcriptCues[index];
   if (!cue || activeTabId === null) return;
@@ -304,6 +372,7 @@ async function seekToTranscriptCue(index) {
 }
 
 function renderTranscript(payload) {
+  renderTranscriptFeedback(payload);
   if (!payload.videoId) {
     showTranscriptEmpty("Open a YouTube video to view the transcript.");
     return;
@@ -372,6 +441,7 @@ async function refreshTranscript() {
   const requestVersion = ++transcriptRequestVersion;
   if (activeTabId === null) {
     transcriptAppliedVersion = requestVersion;
+    renderTranscriptFeedback({});
     showTranscriptEmpty("Open a YouTube video to view the transcript.");
     return;
   }
@@ -382,6 +452,7 @@ async function refreshTranscript() {
     if (!payload?.ok || !Array.isArray(payload.cues)) {
       const reason = payload?.reason || "Could not read the transcript.";
       console.error("Invalid transcript response:", reason);
+      renderTranscriptFeedback({});
       showTranscriptEmpty(reason);
       return;
     }
@@ -390,6 +461,7 @@ async function refreshTranscript() {
     if (requestVersion < transcriptAppliedVersion) return;
     transcriptAppliedVersion = requestVersion;
     console.warn("Could not load transcript:", error);
+    renderTranscriptFeedback({});
     showTranscriptEmpty("Open a YouTube video to view the transcript.");
   }
 }
@@ -413,17 +485,17 @@ async function refreshVideoCacheStatus() {
     if (!result?.ok) {
       throw new Error(result?.reason || "Could not read video cache status.");
     }
+    let status;
     if (result.usingSrt) {
-      els.videoCacheStatus.textContent = `Video cache: SRT: ${result.cueCount} segments`;
-      return;
+      status = `Video cache: SRT: ${result.cueCount} segments`;
+    } else if (!result.stored) {
+      status = "Video cache: Not stored yet";
+    } else {
+      const age = formatCacheAge(result.savedAt);
+      status = `Video cache: Stored (${result.translatedCount}/${result.cueCount} cues translated${age ? `, ${age}` : ""})`;
     }
-    if (!result.stored) {
-      els.videoCacheStatus.textContent = "Video cache: Not stored yet";
-      return;
-    }
-    const age = formatCacheAge(result.savedAt);
-    els.videoCacheStatus.textContent =
-      `Video cache: Stored (${result.translatedCount}/${result.cueCount} cues translated${age ? `, ${age}` : ""})`;
+    els.videoCacheStatus.textContent = [status, result.translationError, result.captionLoadError, result.dubError,
+      result.translationNotice].filter(Boolean).join(" | ");
   } catch (err) {
     if (request !== videoCacheStatusRequest) return;
     console.error("Failed to load video cache status:", err);

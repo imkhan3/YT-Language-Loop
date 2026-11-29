@@ -18,6 +18,7 @@
   const DEFAULT_TTS_SETTINGS = {
     dubMode: "auto",
     geminiApiKey: "",
+    geminiModel: "gemini-3.1-flash-lite",
     azureKey: "",
     azureRegion: "eastus",
     azureVoice: "ar-SA-HamedNeural",
@@ -40,6 +41,9 @@
   let translationRunning = false;
   let translationGeneration = 0;
   const translationInFlight = new Set();
+  const translationFailedBatches = new Set();
+  let translationError = "";
+  let translationNotice = "";
   let currentBlockIdx = 0;
   let currentPassIdx = 0;
   let loopActive = true;
@@ -108,6 +112,9 @@
   let dubFeedbackIsError = false;
   let dubFeedbackTimer = null;
   let lastMissingKeyNotice = "";
+  let alertBanner = null;
+  let dismissedAlertKey = "";
+  let lastAlertKey = "";
 
   let hud = {
     root: null,
@@ -583,6 +590,7 @@
 
     if (!keepManualSrt) {
       captionLoadError = reason;
+      notifyTranscriptUpdated();
       updateHud();
     }
     console.error("[YT Lang Loop] Failed to generate bilingual subtitles:", reason);
@@ -668,6 +676,7 @@
     }
 
     captionLoadError = reason;
+    notifyTranscriptUpdated();
     updateHud();
     return { ok: false, reason };
   }
@@ -738,8 +747,13 @@
   }
 
   function showDubFeedback(message, isError = false, durationMs = isError ? 6000 : 3500) {
+    if (!isError && dubFeedbackIsError) return;
     dubFeedback = `AI Dub: ${message}`;
     dubFeedbackIsError = isError;
+    if (isError) {
+      dismissedAlertKey = "";
+      durationMs = 0;
+    }
     clearTimeout(dubFeedbackTimer);
     if (durationMs > 0) {
       dubFeedbackTimer = setTimeout(() => {
@@ -749,6 +763,7 @@
       }, durationMs);
     }
     updateHud(currentPassResult?.caps, currentPassResult?.audioRes, currentPassResult?.subRes);
+    if (isError) notifyTranscriptUpdated();
   }
 
   function clearDubFeedback() {
@@ -756,6 +771,7 @@
     dubFeedback = "";
     dubFeedbackIsError = false;
     updateHud(currentPassResult?.caps, currentPassResult?.audioRes, currentPassResult?.subRes);
+    notifyTranscriptUpdated();
   }
 
   function getSilentAudioDataUrl() {
@@ -1071,6 +1087,8 @@
   function cueNeedsGeneratedTranslation(cue) {
     return (
       !usingSrt &&
+      (typeof cue?.sourceText === "string" ? cue.sourceText.trim() :
+        typeof cue?.text === "string" ? cue.text.trim() : "") &&
       !(typeof cue?.targetText === "string" && cue.targetText.trim())
     );
   }
@@ -1142,6 +1160,15 @@
     await videoCacheSavePromise;
   }
 
+  function resetTranslationState() {
+    translationGeneration += 1;
+    translationQueue = [];
+    translationInFlight.clear();
+    translationFailedBatches.clear();
+    translationError = "";
+    translationNotice = "";
+  }
+
   function scheduleTranslationBatches() {
     if (
       !settings.enabled ||
@@ -1183,6 +1210,7 @@
       }))
       .filter(batch =>
         !translationInFlight.has(batch.id) &&
+        !translationFailedBatches.has(batch.id) &&
         cues.slice(batch.start, batch.end).some(cueNeedsGeneratedTranslation)
       );
 
@@ -1196,6 +1224,7 @@
       while (translationQueue.length > 0) {
         const batch = translationQueue.shift();
         if (translationInFlight.has(batch.id)) continue;
+        if (translationFailedBatches.has(batch.id)) continue;
         if (!cues.slice(batch.start, batch.end).some(cueNeedsGeneratedTranslation)) continue;
 
         const generation = translationGeneration;
@@ -1235,12 +1264,26 @@
                   cueList[item.index].targetText = translatedText.trim();
                 }
               }
+              if (batchItems.some(item => typeof result.translations?.[item.index] !== "string" ||
+                  !result.translations[item.index].trim())) {
+                throw new Error("Translation batch returned incomplete results.");
+              }
+              translationFailedBatches.delete(batch.id);
+              if (translationFailedBatches.size === 0) translationError = "";
+              if (result.fallbackFrom && result.usedModel) {
+                translationNotice = `Using ${result.usedModel} (${result.fallbackFrom} unavailable)`;
+                showDubFeedback(translationNotice);
+              }
               notifyTranscriptUpdated();
             }
           }
         } catch (error) {
           if (generation === translationGeneration && videoId === currentVideoId && cueList === cues) {
-            showDubFeedback(error.message || "Translation failed", true);
+            translationFailedBatches.add(batch.id);
+            translationError = error?.message || "Translation failed";
+            dismissedAlertKey = "";
+            notifyTranscriptUpdated();
+            updateHud();
           }
         } finally {
           translationInFlight.delete(batch.id);
@@ -1585,7 +1628,8 @@
         if (
           cueNeedsGeneratedTranslation(cue) &&
           (!ttsSettings.geminiApiKey.trim() ||
-            (!translationInFlight.has(batchId) && !translationQueue.some(batch => batch.id === batchId)))
+            (!translationFailedBatches.has(batchId) &&
+              !translationInFlight.has(batchId) && !translationQueue.some(batch => batch.id === batchId)))
         ) {
           cuesNeedingTranslation.push(cue);
         }
@@ -2236,6 +2280,10 @@
       targetLang: settings.targetLang,
       subtitlesPerLoop: settings.subtitlesPerLoop || 5,
       currentBlockIdx,
+      translationError,
+      translationNotice,
+      captionLoadError,
+      dubError: dubFeedbackIsError ? dubFeedback : "",
       activeCueIdx: findCueIndexForTime(getVideoElement()?.currentTime ?? -1),
       translatedCount: cues.filter(cue =>
         typeof cue.targetText === "string" && cue.targetText.trim()
@@ -2345,6 +2393,7 @@
 
       currentVideoId = videoId;
       usingSrt = true;
+      resetTranslationState();
       usingGeneratedSrt = false;
       videoCacheSource = "none";
       videoCacheSavedAt = null;
@@ -2370,6 +2419,7 @@
       await browser.storage.local.remove(`srt_${videoId}`);
       if (getVideoIdFromUrl() !== videoId) return;
       usingSrt = false;
+      resetTranslationState();
       usingGeneratedSrt = false;
       captionLoadError = "";
       generatedCueAttemptVideoId = "";
@@ -2382,16 +2432,88 @@
     }
   }
 
+  function retryTranslation() {
+    resetTranslationState();
+    notifyTranscriptUpdated();
+    updateHud();
+    scheduleTranslationBatches();
+  }
+
+  function retryDub() {
+    dubFailedCueKeys.clear();
+    dubPrefetchSignature = "";
+    clearDubFeedback();
+    ensureDubPrefetchForCurrentBlock();
+  }
+
+  function ensureAlertMounted(player) {
+    if (alertBanner?.root.isConnected) {
+      if (alertBanner.root.parentElement !== player) player.appendChild(alertBanner.root);
+      return;
+    }
+    const root = document.createElement("div");
+    root.id = "yt-lang-loop-alert";
+    root.hidden = true;
+    root.setAttribute("role", "status");
+    root.setAttribute("aria-live", "polite");
+    const text = document.createElement("span");
+    text.className = "ytll-alert-text";
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", event => {
+      event.stopPropagation();
+      if (alertBanner.action === "translation") retryTranslation();
+      else if (alertBanner.action === "dub") retryDub();
+    });
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.textContent = "×";
+    dismiss.setAttribute("aria-label", "Dismiss message");
+    dismiss.addEventListener("click", event => {
+      event.stopPropagation();
+      dismissedAlertKey = lastAlertKey;
+      root.hidden = true;
+    });
+    root.appendChild(text);
+    root.appendChild(retry);
+    root.appendChild(dismiss);
+    player.appendChild(root);
+    alertBanner = { root, text, retry, action: "" };
+  }
+
+  function renderPlayerAlert() {
+    if (!alertBanner) return;
+    const action = translationError ? "translation" : captionLoadError ? "caption" :
+      dubFeedbackIsError ? "dub" : translationNotice ? "notice" : "";
+    const message = translationError || captionLoadError ||
+      (dubFeedbackIsError ? dubFeedback : translationNotice);
+    const key = action ? `${action}:${message}` : "";
+    if (key !== lastAlertKey) {
+      dismissedAlertKey = "";
+      lastAlertKey = key;
+    }
+    alertBanner.action = action;
+    alertBanner.text.textContent = message;
+    alertBanner.retry.hidden = action !== "translation" && action !== "dub";
+    alertBanner.root.classList.toggle("ytll-alert-notice", action === "notice");
+    alertBanner.root.hidden = !settings.enabled || !currentVideoId || !key || dismissedAlertKey === key;
+  }
+
   function ensureHudMounted() {
     const player = document.getElementById("movie_player");
     if (!player) return;
 
+    ensureAlertMounted(player);
     const mobileLayout = window.matchMedia(
       "(max-width: 700px), (max-height: 500px) and (pointer: coarse)"
     ).matches;
     const hudParent = mobileLayout ? document.documentElement : player;
     if (hud.root && hud.root.isConnected) {
       if (hud.root.parentElement !== hudParent) hudParent.appendChild(hud.root);
+      if (hud.subtitleOverlay && hud.subtitleOverlay.parentElement !== player) {
+        player.appendChild(hud.subtitleOverlay);
+      }
       return;
     }
 
@@ -2595,12 +2717,16 @@
   }
 
   function updateHud(caps, audioRes, subRes) {
-    if (!hud.root) ensureHudMounted();
+    ensureHudMounted();
+    renderPlayerAlert();
     if (!hud.root) return;
 
     hud.clearSrtBtn.hidden = !usingSrt;
+    const hasError = Boolean(translationError || dubFeedbackIsError || captionLoadError);
+    hud.root.classList.toggle("ytll-hud-error", hasError);
+    hud.mobileTabBtn.textContent = hasError ? "Loop !" : "Loop";
     hud.metaText.classList.toggle("ytll-ai-dub-active", dubMuteActive);
-    hud.metaText.classList.toggle("ytll-ai-dub-error", dubFeedbackIsError);
+    hud.metaText.classList.toggle("ytll-ai-dub-error", hasError);
     renderCustomSubtitle();
 
     if (!settings.enabled) {
@@ -2614,7 +2740,7 @@
 
     if (blocks.length === 0) {
       hud.statusText.textContent = "Loop: Waiting for captions (enable CC or Load .SRT)...";
-      hud.metaText.textContent = [videoStorageStatus(), captionLoadError, dubFeedback].filter(Boolean).join(" | ");
+      hud.metaText.textContent = [videoStorageStatus(), captionLoadError, translationError, translationNotice, dubFeedback].filter(Boolean).join(" | ");
       return;
     }
 
@@ -2623,6 +2749,9 @@
       hud.metaText.textContent = [
         `Block ${currentBlockIdx + 1}/${blocks.length}`,
         videoStorageStatus(),
+        captionLoadError,
+        translationError,
+        translationNotice,
         dubFeedback
       ].filter(Boolean).join(" | ");
       return;
@@ -2661,6 +2790,12 @@
     }
     if (captionLoadError) {
       meta += ` | ${captionLoadError}`;
+    }
+    if (translationError) {
+      meta += ` | ${translationError}`;
+    }
+    if (translationNotice) {
+      meta += ` | ${translationNotice}`;
     }
     if (dubFeedback) {
       meta += ` | ${dubFeedback}`;
@@ -2863,6 +2998,7 @@
 
   async function initForCurrentVideo() {
     const videoId = getVideoIdFromUrl();
+    if (videoId !== currentVideoId) resetTranslationState();
     if (!videoId) {
       const previousVideo = getVideoElement();
       setDubMuteActive(false, getVideoElement(), null, false);
@@ -2900,6 +3036,7 @@
       currentBlockIdx = 0;
       notifyTranscriptUpdated();
       renderCustomSubtitle();
+      renderPlayerAlert();
       if (hud.root) hud.root.classList.add("ytll-hidden");
       return;
     }
@@ -3029,6 +3166,9 @@
         ? stored.dubMode
         : DEFAULT_TTS_SETTINGS.dubMode,
       geminiApiKey,
+      geminiModel: typeof stored.geminiModel === "string" && stored.geminiModel.trim()
+        ? stored.geminiModel.trim()
+        : DEFAULT_TTS_SETTINGS.geminiModel,
       azureKey: typeof stored.azureKey === "string" ? stored.azureKey : DEFAULT_TTS_SETTINGS.azureKey,
       azureRegion: typeof stored.azureRegion === "string" ? stored.azureRegion : DEFAULT_TTS_SETTINGS.azureRegion,
       azureVoice: typeof stored.azureVoice === "string" ? stored.azureVoice :
@@ -3057,6 +3197,9 @@
     if (!videoId) {
       return { ok: false, reason: "Open a YouTube video before reloading captions" };
     }
+    resetTranslationState();
+    notifyTranscriptUpdated();
+    updateHud();
 
     if (videoId !== currentVideoId) {
       await loadLanguageSettings();
@@ -3109,6 +3252,14 @@
   }
 
   browser.runtime.onMessage.addListener(async message => {
+    if (message?.type === "YTLL_RETRY_TRANSLATION") {
+      retryTranslation();
+      return { ok: true };
+    }
+    if (message?.type === "YTLL_RETRY_DUB") {
+      retryDub();
+      return { ok: true };
+    }
     if (message?.type === "YTLL_TTS_CACHE_CLEARED") {
       stopDubPlayback(false);
       clearDubAudioUrls();
@@ -3172,13 +3323,18 @@
         cacheSource: "none",
         savedAt: null,
         cueCount: 0,
-        translatedCount: 0
+        translatedCount: 0,
+        translationError: "",
+        translationNotice: "",
+        captionLoadError: "",
+        dubError: ""
       };
     }
 
-    const sameVideo = videoId === currentVideoId;
     const sourceLang = message.sourceLang || settings.sourceLang;
     const targetLang = message.targetLang || settings.targetLang;
+    const sameVideo = videoId === currentVideoId;
+    const sameLanguages = sameVideo && sourceLang === settings.sourceLang && targetLang === settings.targetLang;
     const cache = await browser.runtime.sendMessage({
       type: "YTLL_VIDEO_CACHE_GET",
       videoId,
@@ -3197,6 +3353,10 @@
       usingSrt: usingManualSrt,
       cacheSource: sameVideo ? videoCacheSource : (stored ? "cache" : "none"),
       savedAt: cache.updatedAt || (sameVideo ? videoCacheSavedAt : null),
+      translationError: sameLanguages ? translationError : "",
+      translationNotice: sameLanguages ? translationNotice : "",
+      captionLoadError: sameLanguages ? captionLoadError : "",
+      dubError: sameLanguages && dubFeedbackIsError ? dubFeedback : "",
       cueCount: statusCues.length,
       translatedCount: statusCues.filter(cue =>
         typeof cue.targetText === "string" && cue.targetText.trim()
@@ -3207,19 +3367,31 @@
   browser.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
 
-    let geminiKeyChanged = false;
+    let geminiSettingsChanged = false;
     if (changes.ttsSettings) {
       lastAppliedPassConfig = null;
       passConfigRevision++;
       const previousVoice = getActiveAzureVoice();
       const previousGeminiKey = ttsSettings.geminiApiKey;
+      const previousGeminiModel = ttsSettings.geminiModel;
+      const previousTts = ttsSettings;
       ttsSettings = normalizeTtsSettings(changes.ttsSettings.newValue);
-      geminiKeyChanged = ttsSettings.geminiApiKey.trim() && ttsSettings.geminiApiKey !== previousGeminiKey;
+      geminiSettingsChanged = ttsSettings.geminiApiKey !== previousGeminiKey ||
+        ttsSettings.geminiModel !== previousGeminiModel;
+      if (geminiSettingsChanged) {
+        resetTranslationState();
+        notifyTranscriptUpdated();
+      }
       lastMissingKeyNotice = "";
       stopDubPlayback();
       if (previousVoice !== getActiveAzureVoice()) clearDubAudioUrls();
+      if (dubFeedbackIsError && (previousVoice !== getActiveAzureVoice() ||
+          previousTts.azureKey !== ttsSettings.azureKey || previousTts.azureRegion !== ttsSettings.azureRegion ||
+          previousTts.dubMode !== ttsSettings.dubMode)) {
+        clearDubFeedback();
+      }
       if (!changes.settings) {
-        if (geminiKeyChanged) scheduleTranslationBatches();
+        if (geminiSettingsChanged) scheduleTranslationBatches();
         const caps = lastKnownCaps?.videoId === currentVideoId ? lastKnownCaps.caps : null;
         const currentConfig = getPassConfig(currentPassIdx);
         const needsAudioRestore = settings.enabled && loopActive &&
@@ -3261,6 +3433,8 @@
     const languagesChanged =
       settings.targetLang !== prevTarget || settings.sourceLang !== prevSource;
     if (languagesChanged) {
+      resetTranslationState();
+      notifyTranscriptUpdated();
       currentPassResult = null;
       lastKnownCaps = null;
     }
@@ -3306,7 +3480,7 @@
       return;
     }
 
-    if (geminiKeyChanged && !languagesChanged) scheduleTranslationBatches();
+    if (geminiSettingsChanged && !languagesChanged) scheduleTranslationBatches();
     if (changes.ttsSettings && !languagesChanged) syncDubActivation(currentPassResult);
 
     if (settings.targetLang !== prevTarget) {
