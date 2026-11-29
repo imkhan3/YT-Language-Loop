@@ -10,6 +10,7 @@ function createHarness(fetch, model = "test-model") {
   const audio = new Map();
   const delays = [];
   const calls = { translationGetBatch: 0, translationPutBatch: 0, audioGetBatch: 0 };
+  const openedTabs = [];
   let listener;
   const context = {
     crypto: webcrypto,
@@ -26,7 +27,11 @@ function createHarness(fetch, model = "test-model") {
           azureKey: "azure-key", azureRegion: "eastus", azureVoice: "ar-SA-HamedNeural"
         } };
       } } },
-      runtime: { onMessage: { addListener(fn) { listener = fn; } } }
+      runtime: {
+        getURL: value => `moz-extension://test/${value}`,
+        onMessage: { addListener(fn) { listener = fn; } }
+      },
+      tabs: { async create(details) { openedTabs.push(details.url); } }
     },
     YTLLTranslationCache: {
       async get(key) { return translations.get(key) || null; },
@@ -47,7 +52,8 @@ function createHarness(fetch, model = "test-model") {
   const source = fs.readFileSync(path.join(__dirname, "..", "background.js"), "utf8") +
     "\nglobalThis.testHooks = { createTranslationCacheKey, createCacheKey, getVoiceLocale, getTestPhraseForVoice, textToInnerSsml, textToSsml, itemsToBatchSsml, requestGeminiTranslation, requestGeminiBatchTranslation, getModelFallbackChain };";
   vm.runInNewContext(source, context);
-  return { message: message => listener(message), hooks: context.testHooks, translations, audio, calls, delays };
+  return { message: (message, sender) => listener(message, sender), hooks: context.testHooks,
+    translations, audio, calls, delays, openedTabs };
 }
 
 function geminiResponse(text) {
@@ -61,6 +67,16 @@ function httpError(status) {
 function requestedModel(url) {
   return new URL(url).pathname.split("/").at(-1).split(":")[0];
 }
+
+test("settings tabs retain the sender tab ID when available", async () => {
+  const h = createHarness(() => { throw new Error("Unexpected network request"); });
+  assert.equal((await h.message({ type: "YTLL_OPEN_SETTINGS" }, { tab: { id: 42 } })).ok, true);
+  assert.equal((await h.message({ type: "YTLL_OPEN_SETTINGS" }, {})).ok, true);
+  assert.deepEqual(h.openedTabs, [
+    "moz-extension://test/popup.html?tabId=42",
+    "moz-extension://test/popup.html"
+  ]);
+});
 
 test("Gemini fallback chains start at the configured model", () => {
   const { hooks } = createHarness(() => { throw new Error("Unexpected network request"); });

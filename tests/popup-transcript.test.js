@@ -34,16 +34,22 @@ class Element {
   scrollIntoView() { this.scrollCount++; }
 }
 
-function createHarness(initialStored = {}, initialize = false) {
+function createHarness(initialStored = {}, initialize = false, options = {}) {
   const elements = new Map();
   const sent = [];
   const writes = [];
   const stored = structuredClone(initialStored);
   let onMessage;
+  let onStorageChanged;
+  let onActivated;
+  let onUpdated;
+  let currentTabId = 7;
+  let queryTabs = async () => [{ id: currentTabId }];
   let timer = null;
   let onGetTranscript = async () => ({ ok: true, videoId: "", cues: [] });
   let onGetVideoStatus = async () => ({ ok: true, stored: false });
   const document = {
+    body: new Element(),
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, new Element());
       return elements.get(id);
@@ -62,6 +68,7 @@ function createHarness(initialStored = {}, initialize = false) {
       async sendMessage(message) { sent.push(message); return { ok: true }; }
     },
     storage: {
+      onChanged: { addListener(listener) { onStorageChanged = listener; } },
       local: {
         async get() { return structuredClone(stored); },
         async set(value) {
@@ -72,11 +79,13 @@ function createHarness(initialStored = {}, initialize = false) {
       }
     },
     tabs: {
-      async query() { return [{ id: 7 }]; },
+      onActivated: { addListener(listener) { onActivated = listener; } },
+      onUpdated: { addListener(listener) { onUpdated = listener; } },
+      async query() { return queryTabs(); },
       async sendMessage(id, message) {
         sent.push({ id, ...message });
-        if (message.type === "YTLL_GET_TRANSCRIPT") return onGetTranscript();
-        if (message.type === "YTLL_GET_VIDEO_STATUS") return onGetVideoStatus();
+        if (message.type === "YTLL_GET_TRANSCRIPT") return onGetTranscript(id);
+        if (message.type === "YTLL_GET_VIDEO_STATUS") return onGetVideoStatus(id);
         return { ok: true };
       }
     }
@@ -84,7 +93,8 @@ function createHarness(initialStored = {}, initialize = false) {
   const context = {
     document,
     browser,
-    window: { addEventListener() {} },
+    window: { addEventListener() {}, location: { search: options.search || "" } },
+    URLSearchParams,
     console,
     structuredClone,
     setInterval(callback) { timer = callback; return 1; },
@@ -92,6 +102,12 @@ function createHarness(initialStored = {}, initialize = false) {
     setTimeout() { return 1; },
     clearTimeout() {}
   };
+  if (options.withoutOptionalApis) {
+    delete document.body;
+    delete context.window.location;
+    delete browser.tabs.onActivated;
+    delete browser.tabs.onUpdated;
+  }
   const source = fs.readFileSync(path.join(__dirname, "..", "popup.js"), "utf8")
     .replace(/init\(\);\s*$/, `
       globalThis.testHooks = {
@@ -108,7 +124,12 @@ function createHarness(initialStored = {}, initialize = false) {
     sent,
     stored,
     writes,
+    body: document.body,
     message: (payload, tabId) => onMessage(payload, { tab: { id: tabId } }),
+    changeStoredSettings(value) { onStorageChanged({ settings: { newValue: value } }, "local"); },
+    activate(id) { currentTabId = id; return onActivated?.({ tabId: id }); },
+    updateTab(id, changeInfo) { return onUpdated?.(id, changeInfo); },
+    setQuery(fn) { queryTabs = fn; },
     setGetTranscript(fn) { onGetTranscript = fn; },
     setGetVideoStatus(fn) { onGetVideoStatus = fn; },
     hasTimer: () => timer !== null
@@ -130,6 +151,117 @@ function payload() {
 function descendantText(element) {
   return [element.textContent, ...element.children.flatMap(descendantText)];
 }
+
+test("tab-mode settings route transcript, retry, seek, reload and cache actions to the originating tab", async () => {
+  const h = createHarness({}, true, { search: "?tabId=42" });
+  h.setGetTranscript(async () => ({ ...payload(), translationError: "Test failure" }));
+  await h.hooks.init();
+  assert.equal(h.body.classList.contains("is-tab"), true);
+  assert.equal(h.body.classList.contains("is-sidebar"), false);
+  await h.element("transcriptList").children[0].dispatch("click");
+  await h.element("transcriptFeedback").children[0].children[1].dispatch("click");
+  await h.element("reloadCaptionsBtn").dispatch("click");
+  await h.element("clearTtsCacheBtn").dispatch("click");
+  await h.element("clearVideoCacheBtn").dispatch("click");
+  await h.element("clearTranslationCacheBtn").dispatch("click");
+  for (const type of ["YTLL_GET_TRANSCRIPT", "YTLL_GET_VIDEO_STATUS", "YTLL_SEEK_TO_TIME",
+    "YTLL_RETRY_TRANSLATION", "YTLL_RELOAD_CAPTIONS", "YTLL_TTS_CACHE_CLEARED", "YTLL_VIDEO_CACHE_CLEARED"]) {
+    const messages = h.sent.filter(message => message.type === type);
+    assert.ok(messages.length > 0, `missing ${type}`);
+    assert.ok(messages.every(message => message.id === 42), `${type} targeted another tab`);
+  }
+});
+
+test("sidebar follows the active tab and refreshes when its URL changes", async () => {
+  const h = createHarness({}, true, { search: "?sidebar=1" });
+  h.setGetTranscript(async id => ({ ...payload(), videoId: `video${id}` }));
+  await h.hooks.init();
+  assert.equal(h.body.classList.contains("is-sidebar"), true);
+  assert.equal(h.body.classList.contains("is-tab"), false);
+  await h.activate(42);
+  assert.ok(h.sent.some(message => message.id === 42 && message.type === "YTLL_GET_TRANSCRIPT"));
+  assert.ok(h.sent.some(message => message.id === 42 && message.type === "YTLL_GET_VIDEO_STATUS"));
+  const before = h.sent.length;
+  h.updateTab(7, { url: "https://www.youtube.com/watch?v=other" });
+  h.updateTab(42, { status: "loading" });
+  assert.equal(h.sent.length, before);
+  h.updateTab(42, { url: "https://www.youtube.com/watch?v=new" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(h.sent.slice(before).some(message => message.id === 42 && message.type === "YTLL_GET_TRANSCRIPT"));
+  assert.ok(h.sent.slice(before).some(message => message.id === 42 && message.type === "YTLL_GET_VIDEO_STATUS"));
+  const afterUrl = h.sent.length;
+  h.updateTab(42, { status: "complete" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(h.sent.slice(afterUrl).some(message => message.id === 42 && message.type === "YTLL_GET_TRANSCRIPT"));
+});
+
+test("a stale active-tab query cannot retarget the sidebar after a tab switch", async () => {
+  const h = createHarness({}, true, { search: "?sidebar=1" });
+  h.setGetTranscript(async id => ({ ...payload(), videoId: `video${id}` }));
+  await h.hooks.init();
+  let finishOldQuery;
+  let count = 0;
+  h.setQuery(() => {
+    count++;
+    return count === 1
+      ? new Promise(resolve => { finishOldQuery = resolve; })
+      : Promise.resolve([{ id: 42 }]);
+  });
+  const oldStatus = h.hooks.refreshVideoCacheStatus();
+  await h.activate(42);
+  finishOldQuery([{ id: 7 }]);
+  await oldStatus;
+  const before = h.sent.length;
+  await h.element("transcriptList").children[0].dispatch("click");
+  assert.ok(h.sent.slice(before).some(message => message.type === "YTLL_SEEK_TO_TIME" && message.id === 42));
+});
+
+test("invalid tab IDs and missing optional popup APIs fall back to the active tab", async () => {
+  const invalid = createHarness({}, true, { search: "?tabId=42x" });
+  await invalid.hooks.init();
+  assert.equal(invalid.body.classList.contains("is-tab"), false);
+  assert.ok(invalid.sent.some(message => message.id === 7 && message.type === "YTLL_GET_TRANSCRIPT"));
+  const minimal = createHarness({}, true, { withoutOptionalApis: true });
+  await minimal.hooks.init();
+  assert.ok(minimal.sent.some(message => message.id === 7 && message.type === "YTLL_GET_VIDEO_STATUS"));
+});
+
+test("subtitle size loads clamped, updates its percentage, and persists", async () => {
+  const h = createHarness({ settings: { subtitleScale: 2 } }, true);
+  await h.hooks.init();
+  assert.equal(h.element("subtitleScale").value, 1.5);
+  assert.equal(h.element("subtitleScaleValue").textContent, "150%");
+  h.element("subtitleScale").value = "0.85";
+  await h.element("subtitleScale").dispatch("input");
+  assert.equal(h.element("subtitleScaleValue").textContent, "85%");
+  assert.equal(h.stored.settings.subtitleScale, 0.85);
+  h.element("subtitleScale").value = "0.5";
+  await h.element("subtitleScale").dispatch("change");
+  assert.equal(h.element("subtitleScaleValue").textContent, "50%");
+  assert.equal(h.stored.settings.subtitleScale, 0.5);
+  await h.element("resetBtn").dispatch("click");
+  assert.equal(h.stored.settings.subtitleScale, 1);
+  assert.equal(h.element("subtitleScaleValue").textContent, "100%");
+  const invalid = createHarness({ settings: { subtitleScale: "invalid" } }, true);
+  await invalid.hooks.init();
+  assert.equal(invalid.element("subtitleScaleValue").textContent, "100%");
+});
+
+test("popup saves preserve HUD preferences, including changes while open", async () => {
+  const h = createHarness({ settings: { mobileSubtitleBottomPct: 24.5, mobileTabTopPct: 67,
+    hudMinimized: true } }, true);
+  await h.hooks.init();
+  h.element("subtitleScale").value = "1.1";
+  await h.element("subtitleScale").dispatch("input");
+  assert.equal(h.stored.settings.mobileSubtitleBottomPct, 24.5);
+  assert.equal(h.stored.settings.mobileTabTopPct, 67);
+  assert.equal(h.stored.settings.hudMinimized, true);
+  h.changeStoredSettings({ mobileSubtitleBottomPct: 38.2, mobileTabTopPct: 80.4, hudMinimized: false });
+  await h.element("subtitleScale").dispatch("change");
+  assert.equal(h.stored.settings.mobileSubtitleBottomPct, 38.2);
+  assert.equal(h.stored.settings.mobileTabTopPct, 80.4);
+  assert.equal(h.stored.settings.hudMinimized, false);
+});
 
 test("renders safe cue text, progress, direction, blocks, and seeks", async () => {
   const h = createHarness();

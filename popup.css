@@ -23,6 +23,16 @@ body {
   width: 390px;
 }
 
+body.is-sidebar {
+  width: 100%;
+}
+
+body.is-tab {
+  width: 100%;
+  max-width: 520px;
+  margin: 0 auto;
+}
+
 .container {
   padding: 12px;
   display: flex;
@@ -340,6 +350,19 @@ main.disabled {
 
 .inline-field input[type="number"] {
   width: 68px;
+}
+
+.range-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.range-value {
+  min-width: 38px;
+  text-align: right;
+  font-weight: 600;
+  color: var(--accent);
 }
 
 input[type="number"],

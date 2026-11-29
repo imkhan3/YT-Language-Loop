@@ -7,6 +7,10 @@
     targetLang: "ar",
     sourceLang: "en",
     subtitlesPerLoop: 5,
+    subtitleScale: 1.0,
+    mobileSubtitleBottomPct: 12,
+    mobileTabTopPct: 50,
+    hudMinimized: false,
     numPlaybacks: 3,
     playbacks: [
       { audio: "source", subtitles: "target", speed: 1.0 },
@@ -116,6 +120,8 @@
   let alertBanner = null;
   let dismissedAlertKey = "";
   let lastAlertKey = "";
+  let subtitleDrag = null;
+  let tabDrag = null;
 
   let hud = {
     root: null,
@@ -128,6 +134,8 @@
     loadSrtBtn: null,
     clearSrtBtn: null,
     mobileTabBtn: null,
+    minimizeBtn: null,
+    settingsBtn: null,
     subtitleOverlay: null,
     subtitleTargetLine: null,
     subtitleSourceLine: null
@@ -704,6 +712,23 @@
 
   function getVideoElement() {
     return document.querySelector("video.html5-main-video") || document.querySelector("video");
+  }
+
+  function isMobileLayout() {
+    return typeof window.matchMedia === "function" &&
+      window.matchMedia("(max-width: 700px), (max-height: 500px) and (pointer: coarse)").matches;
+  }
+
+  function clampNumber(value, min, max, fallback) {
+    return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+  }
+
+  function samePlaybackSettings(previous, next) {
+    return previous.enabled === next.enabled &&
+      previous.sourceLang === next.sourceLang && previous.targetLang === next.targetLang &&
+      previous.subtitlesPerLoop === next.subtitlesPerLoop && previous.numPlaybacks === next.numPlaybacks &&
+      previous.firstSpeed === next.firstSpeed && previous.speedIncrement === next.speedIncrement &&
+      JSON.stringify(previous.playbacks) === JSON.stringify(next.playbacks);
   }
 
   function getVideoIdFromUrl() {
@@ -2369,6 +2394,16 @@
     if (!hud.subtitleOverlay) return;
 
     const overlay = hud.subtitleOverlay;
+    overlay.style?.setProperty?.("--ytll-sub-scale",
+      String(clampNumber(Number(settings.subtitleScale), 0.5, 1.5, 1)));
+    if (overlay.style) {
+      if (isMobileLayout()) {
+        overlay.style.bottom = `${subtitleDrag?.value ??
+          clampNumber(Number(settings.mobileSubtitleBottomPct), 4, 82, 12)}%`;
+      } else {
+        overlay.style.removeProperty?.("bottom");
+      }
+    }
     const video = getVideoElement();
     const subMode = getPassConfig(currentPassIdx).subMode;
     const targetLine = hud.subtitleTargetLine;
@@ -2536,27 +2571,93 @@
     alertBanner.root.hidden = !settings.enabled || !currentVideoId || !key || dismissedAlertKey === key;
   }
 
+  function bindMobileVerticalDrag(element, start, move, finish) {
+    const pointerEvents = typeof window.PointerEvent === "function";
+    let active = null;
+    const findTouch = (touches, id) => Array.from(touches || []).find(touch => touch.identifier === id);
+    element.addEventListener(pointerEvents ? "pointerdown" : "touchstart", event => {
+      if (!isMobileLayout() || active || event.isPrimary === false ||
+          (event.button !== undefined && event.button !== 0)) return;
+      const point = pointerEvents ? event : event.changedTouches?.[0];
+      if (!point || !Number.isFinite(point.clientY)) return;
+      active = { id: pointerEvents ? event.pointerId : point.identifier };
+      start(point.clientY, event);
+      if (pointerEvents) element.setPointerCapture?.(event.pointerId);
+    }, { passive: false });
+    element.addEventListener(pointerEvents ? "pointermove" : "touchmove", event => {
+      if (!active) return;
+      const point = pointerEvents
+        ? (event.pointerId === active.id ? event : null)
+        : findTouch(event.touches, active.id);
+      if (point && Number.isFinite(point.clientY)) move(point.clientY, event);
+    }, { passive: false });
+    const end = event => {
+      if (!active) return;
+      const point = pointerEvents
+        ? (event.pointerId === active.id ? event : null)
+        : findTouch(event.changedTouches, active.id);
+      if (!point) return;
+      active = null;
+      finish(event);
+    };
+    element.addEventListener(pointerEvents ? "pointerup" : "touchend", end, { passive: false });
+    element.addEventListener(pointerEvents ? "pointercancel" : "touchcancel", end, { passive: false });
+  }
+
+  function saveHudSettings() {
+    return browser.storage.local.set({ settings }).catch(error => {
+      console.error("[YT Lang Loop] Failed to save HUD settings:", error);
+      showDubFeedback(`Could not save HUD settings: ${error.message}`, true);
+    });
+  }
+
+  function saveMobilePosition(key, value) {
+    const rounded = Math.round(value * 10) / 10;
+    if (settings[key] === rounded) return;
+    settings[key] = rounded;
+    saveHudSettings();
+  }
+
+  function applyMobileTabPosition(root) {
+    if (!root?.style) return;
+    if (isMobileLayout()) {
+      root.style.top = `${tabDrag?.value ?? clampNumber(Number(settings.mobileTabTopPct), 12, 88, 50)}%`;
+    } else {
+      root.style.removeProperty?.("top");
+    }
+  }
+
+  function applyHudMinimized(root, button) {
+    const minimized = Boolean(settings.hudMinimized);
+    root.classList.toggle("ytll-minimized", minimized);
+    button.textContent = minimized ? "+" : "−";
+    button.title = minimized ? "Expand loop controls" : "Minimize loop controls";
+    button.setAttribute("aria-label", button.title);
+    button.setAttribute("aria-expanded", String(!minimized));
+  }
+
   function ensureHudMounted() {
     const player = document.getElementById("movie_player");
     if (!player) return;
 
     ensureAlertMounted(player);
-    const mobileLayout = window.matchMedia(
-      "(max-width: 700px), (max-height: 500px) and (pointer: coarse)"
-    ).matches;
+    const mobileLayout = isMobileLayout();
     const hudParent = mobileLayout ? document.documentElement : player;
     if (hud.root && hud.root.isConnected) {
       if (hud.root.parentElement !== hudParent) hudParent.appendChild(hud.root);
       if (hud.subtitleOverlay && hud.subtitleOverlay.parentElement !== player) {
         player.appendChild(hud.subtitleOverlay);
       }
+      applyMobileTabPosition(hud.root);
       return;
     }
 
     const root = document.createElement("div");
     root.id = "yt-lang-loop-hud";
+    applyMobileTabPosition(root);
 
     const mobileTabBtn = document.createElement("button");
+    let suppressNextTabClick = false;
     mobileTabBtn.type = "button";
     mobileTabBtn.className = "ytll-mobile-tab";
     mobileTabBtn.textContent = "Loop";
@@ -2566,11 +2667,40 @@
     mobileTabBtn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (suppressNextTabClick) {
+        suppressNextTabClick = false;
+        if (e.detail !== 0) return;
+      }
       unlockDubAudio();
       const isOpen = root.classList.toggle("ytll-mobile-open");
       mobileTabBtn.title = isOpen ? "Close loop controls" : "Open loop controls";
       mobileTabBtn.setAttribute("aria-label", mobileTabBtn.title);
       mobileTabBtn.setAttribute("aria-expanded", String(isOpen));
+    });
+    bindMobileVerticalDrag(mobileTabBtn, (startY, event) => {
+      suppressNextTabClick = false;
+      event.stopPropagation();
+      const value = clampNumber(Number(settings.mobileTabTopPct), 12, 88, 50);
+      tabDrag = { startY, startValue: value, value, moved: false };
+    }, (currentY, event) => {
+      if (!tabDrag) return;
+      const delta = currentY - tabDrag.startY;
+      if (Math.abs(delta) >= 8) tabDrag.moved = true;
+      if (!tabDrag.moved) return;
+      event.preventDefault();
+      event.stopPropagation();
+      tabDrag.value = clampNumber(tabDrag.startValue + delta / (window.innerHeight || 600) * 100, 12, 88, 50);
+      applyMobileTabPosition(root);
+    }, event => {
+      if (!tabDrag) return;
+      const drag = tabDrag;
+      tabDrag = null;
+      if (drag.moved) {
+        event.stopPropagation();
+        suppressNextTabClick = true;
+        saveMobilePosition("mobileTabTopPct", drag.value);
+      }
+      applyMobileTabPosition(root);
     });
 
     const info = document.createElement("div");
@@ -2617,6 +2747,33 @@
     clearSrtBtn.textContent = "Clear .SRT";
     clearSrtBtn.title = "Remove saved SRT subtitles for this video";
     clearSrtBtn.hidden = !usingSrt;
+
+    const settingsBtn = document.createElement("button");
+    settingsBtn.type = "button";
+    settingsBtn.className = "ytll-mobile-only";
+    settingsBtn.textContent = "Settings";
+    settingsBtn.title = "Open full extension settings";
+    settingsBtn.addEventListener("click", async event => {
+      event.stopPropagation();
+      try {
+        const result = await browser.runtime.sendMessage({ type: "YTLL_OPEN_SETTINGS" });
+        if (!result?.ok) throw new Error(result?.reason || "Could not open settings");
+      } catch (error) {
+        console.error("[YT Lang Loop] Failed to open settings:", error);
+        showDubFeedback(error.message || "Could not open settings", true);
+      }
+    });
+
+    const minimizeBtn = document.createElement("button");
+    minimizeBtn.type = "button";
+    minimizeBtn.className = "ytll-minimize-btn";
+    applyHudMinimized(root, minimizeBtn);
+    minimizeBtn.addEventListener("click", event => {
+      event.stopPropagation();
+      settings.hudMinimized = !settings.hudMinimized;
+      updateHud(currentPassResult?.caps, currentPassResult?.audioRes, currentPassResult?.subRes);
+      return saveHudSettings();
+    });
 
     const fileInput = document.createElement("input");
     fileInput.type = "file";
@@ -2707,10 +2864,12 @@
     actions.appendChild(toggleBtn);
     actions.appendChild(loadSrtBtn);
     actions.appendChild(clearSrtBtn);
+    actions.appendChild(settingsBtn);
 
     root.appendChild(mobileTabBtn);
     root.appendChild(info);
     root.appendChild(actions);
+    root.appendChild(minimizeBtn);
     root.appendChild(fileInput);
 
     const subtitleOverlay = document.createElement("div");
@@ -2724,6 +2883,33 @@
     subtitleSourceLine.hidden = true;
     subtitleOverlay.appendChild(subtitleTargetLine);
     subtitleOverlay.appendChild(subtitleSourceLine);
+    subtitleOverlay.addEventListener("click", event => {
+      if (!isMobileLayout()) return;
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    bindMobileVerticalDrag(subtitleOverlay, (startY, event) => {
+      event.stopPropagation();
+      event.preventDefault();
+      const height = document.getElementById("movie_player")?.getBoundingClientRect?.()?.height ||
+        window.innerHeight || 400;
+      const value = clampNumber(Number(settings.mobileSubtitleBottomPct), 4, 82, 12);
+      subtitleDrag = { startY, startValue: value, value, height };
+    }, (currentY, event) => {
+      if (!subtitleDrag) return;
+      event.stopPropagation();
+      event.preventDefault();
+      subtitleDrag.value = clampNumber(subtitleDrag.startValue +
+        (subtitleDrag.startY - currentY) / subtitleDrag.height * 100, 4, 82, 12);
+      if (subtitleOverlay.style) subtitleOverlay.style.bottom = `${subtitleDrag.value}%`;
+    }, event => {
+      if (!subtitleDrag) return;
+      event.stopPropagation();
+      const value = subtitleDrag.value;
+      subtitleDrag = null;
+      saveMobilePosition("mobileSubtitleBottomPct", value);
+      renderCustomSubtitle();
+    });
     player.appendChild(subtitleOverlay);
     hudParent.appendChild(root);
 
@@ -2738,6 +2924,8 @@
       loadSrtBtn,
       clearSrtBtn,
       mobileTabBtn,
+      minimizeBtn,
+      settingsBtn,
       subtitleOverlay,
       subtitleTargetLine,
       subtitleSourceLine
@@ -2758,6 +2946,7 @@
     if (!hud.root) return;
 
     hud.clearSrtBtn.hidden = !usingSrt;
+    applyHudMinimized(hud.root, hud.minimizeBtn);
     const hasError = Boolean(translationError || dubFeedbackIsError || captionLoadError);
     hud.root.classList.toggle("ytll-hud-error", hasError);
     hud.mobileTabBtn.textContent = hasError ? "Loop !" : "Loop";
@@ -3445,6 +3634,12 @@
     }
 
     if (!changes.settings) return;
+    const newSettings = { ...structuredClone(DEFAULT_SETTINGS), ...changes.settings.newValue };
+    if (!changes.ttsSettings && samePlaybackSettings(settings, newSettings)) {
+      settings = newSettings;
+      updateHud(currentPassResult?.caps, currentPassResult?.audioRes, currentPassResult?.subRes);
+      return;
+    }
     lastAppliedPassConfig = null;
     passConfigRevision++;
     passSettingsRequestId++;
@@ -3454,7 +3649,7 @@
     const prevEnabled = settings.enabled;
     const previousVoice = getActiveAzureVoice();
 
-    settings = { ...structuredClone(DEFAULT_SETTINGS), ...changes.settings.newValue };
+    settings = newSettings;
     if (previousVoice !== getActiveAzureVoice()) {
       stopDubPlayback();
       clearDubAudioUrls();
@@ -3556,7 +3751,10 @@
       }
     }, true);
 
-    window.addEventListener("resize", ensureHudMounted);
+    window.addEventListener("resize", () => {
+      ensureHudMounted();
+      renderCustomSubtitle();
+    });
     const handleNavigation = () => {
       clearTimeout(navigationTimer);
       navigationTimer = setTimeout(initForCurrentVideo, 300);

@@ -18,6 +18,10 @@ const DEFAULT_SETTINGS = {
   targetLang: "ar",
   sourceLang: "en",
   subtitlesPerLoop: 5,
+  subtitleScale: 1.0,
+  mobileSubtitleBottomPct: 12,
+  mobileTabTopPct: 50,
+  hudMinimized: false,
   numPlaybacks: 3,
   playbacks: [
     { audio: "source", subtitles: "target", speed: 1.0 },
@@ -43,7 +47,13 @@ let ttsSettings = structuredClone(DEFAULT_TTS_SETTINGS);
 let playbackCache = structuredClone(DEFAULT_SETTINGS.playbacks);
 let statusTimer = null;
 let testAudio = null;
-let activeTabId = null;
+const params = new URLSearchParams(window.location?.search || "");
+const isSidebar = params.get("sidebar") === "1";
+const explicitTabId = /^\d+$/.test(params.get("tabId") || "") ? Number(params.get("tabId")) : null;
+document.body?.classList?.toggle("is-sidebar", isSidebar);
+document.body?.classList?.toggle("is-tab", !isSidebar && explicitTabId !== null);
+let activeTabId = explicitTabId;
+let sidebarRefreshVersion = 0;
 let transcriptPollTimer = null;
 let transcriptRequestVersion = 0;
 let transcriptAppliedVersion = 0;
@@ -64,6 +74,8 @@ const els = {
   sourceLang: document.getElementById("sourceLang"),
   swapLangsBtn: document.getElementById("swapLangsBtn"),
   subtitlesPerLoop: document.getElementById("subtitlesPerLoop"),
+  subtitleScale: document.getElementById("subtitleScale"),
+  subtitleScaleValue: document.getElementById("subtitleScaleValue"),
   numPlaybacks: document.getElementById("numPlaybacks"),
   playbackList: document.getElementById("playback-list"),
   resetBtn: document.getElementById("resetBtn"),
@@ -108,6 +120,35 @@ function clamp(val, min, max, fallback) {
 function normalizeSpeed(val, fallback = 1.0) {
   const clamped = clamp(Number(val), 0.25, 2.0, fallback);
   return Math.round(clamped * 100) / 100;
+}
+
+function normalizeSubtitleScale(value) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? clamp(value, 0.5, 1.5, DEFAULT_SETTINGS.subtitleScale)
+    : DEFAULT_SETTINGS.subtitleScale;
+}
+
+async function getTargetTabId() {
+  if (explicitTabId !== null) return explicitTabId;
+  const request = sidebarRefreshVersion;
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  if (request !== sidebarRefreshVersion) return getTargetTabId();
+  if (typeof tab?.id === "number") activeTabId = tab.id;
+  return activeTabId;
+}
+
+async function refreshSidebarTarget() {
+  const request = ++sidebarRefreshVersion;
+  transcriptAppliedVersion = ++transcriptRequestVersion;
+  videoCacheStatusRequest++;
+  try {
+    await getTargetTabId();
+    if (request !== sidebarRefreshVersion) return;
+    await Promise.all([refreshTranscript(), refreshVideoCacheStatus()]);
+  } catch (error) {
+    console.error("Failed to refresh sidebar tab:", error);
+    showStatus(`Could not update active tab: ${error.message}`, true);
+  }
 }
 
 function showStatus(message, isError = false) {
@@ -470,13 +511,13 @@ async function refreshVideoCacheStatus() {
   const request = ++videoCacheStatusRequest;
   els.videoCacheStatus.textContent = "Video cache: Checking…";
   try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    const tabId = await getTargetTabId();
     if (request !== videoCacheStatusRequest) return;
-    if (!tab || typeof tab.id !== "number") {
+    if (tabId === null) {
       els.videoCacheStatus.textContent = "Video cache: No active tab";
       return;
     }
-    const result = await browser.tabs.sendMessage(tab.id, {
+    const result = await browser.tabs.sendMessage(tabId, {
       type: "YTLL_GET_VIDEO_STATUS",
       sourceLang: state.sourceLang,
       targetLang: state.targetLang
@@ -505,9 +546,9 @@ async function refreshVideoCacheStatus() {
 
 async function refreshAfterVideoCacheClear() {
   try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (tab && typeof tab.id === "number") {
-      await browser.tabs.sendMessage(tab.id, { type: "YTLL_VIDEO_CACHE_CLEARED" });
+    const tabId = await getTargetTabId();
+    if (tabId !== null) {
+      await browser.tabs.sendMessage(tabId, { type: "YTLL_VIDEO_CACHE_CLEARED" });
     }
   } catch (error) {
     console.warn("Could not notify the active tab that video cache was cleared:", error);
@@ -540,9 +581,9 @@ async function clearTtsCache() {
       throw new Error(result?.reason || "Could not clear the audio cache.");
     }
     try {
-      const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-      if (tab && typeof tab.id === "number") {
-        const response = await browser.tabs.sendMessage(tab.id, { type: "YTLL_TTS_CACHE_CLEARED" });
+      const tabId = await getTargetTabId();
+      if (tabId !== null) {
+        const response = await browser.tabs.sendMessage(tabId, { type: "YTLL_TTS_CACHE_CLEARED" });
         if (response?.ok === false) throw new Error(response.reason || "Could not clear active audio.");
       }
     } catch (error) {
@@ -721,12 +762,12 @@ async function reloadCaptions() {
   els.reloadCaptionsBtn.disabled = true;
   showStatus("Reloading…");
   try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (!tab || typeof tab.id !== "number") {
+    const tabId = await getTargetTabId();
+    if (tabId === null) {
       throw new Error("No active tab found");
     }
 
-    const result = await browser.tabs.sendMessage(tab.id, { type: "YTLL_RELOAD_CAPTIONS" });
+    const result = await browser.tabs.sendMessage(tabId, { type: "YTLL_RELOAD_CAPTIONS" });
     if (!result?.ok) {
       throw new Error(result?.reason || "Could not reload captions on this tab");
     }
@@ -752,6 +793,8 @@ function syncFormFromState() {
   els.targetLang.value = state.targetLang;
   els.sourceLang.value = state.sourceLang;
   els.subtitlesPerLoop.value = state.subtitlesPerLoop;
+  els.subtitleScale.value = state.subtitleScale;
+  els.subtitleScaleValue.textContent = `${Math.round(state.subtitleScale * 100)}%`;
   els.numPlaybacks.value = state.numPlaybacks;
 
   renderPlaybacks();
@@ -763,6 +806,24 @@ function switchVoiceForTargetLanguage() {
 }
 
 function bindEvents() {
+  browser.storage.onChanged?.addListener((changes, area) => {
+    if (area !== "local" || !changes.settings) return;
+    const saved = changes.settings.newValue || {};
+    state.mobileSubtitleBottomPct = typeof saved.mobileSubtitleBottomPct === "number" &&
+      Number.isFinite(saved.mobileSubtitleBottomPct)
+      ? clamp(saved.mobileSubtitleBottomPct, 4, 82, 12) : 12;
+    state.mobileTabTopPct = typeof saved.mobileTabTopPct === "number" && Number.isFinite(saved.mobileTabTopPct)
+      ? clamp(saved.mobileTabTopPct, 12, 88, 50) : 50;
+    state.hudMinimized = saved.hudMinimized === true;
+  });
+  if (isSidebar) {
+    browser.tabs?.onActivated?.addListener(() => refreshSidebarTarget());
+    browser.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+      if (tabId === activeTabId && (changeInfo.url || changeInfo.status === "complete")) {
+        refreshSidebarTarget();
+      }
+    });
+  }
   els.transcriptCard.addEventListener("toggle", () => {
     if (els.transcriptCard.open) {
       scrollToActiveOnNextTranscript = true;
@@ -828,6 +889,15 @@ function bindEvents() {
     saveSettings();
   });
 
+  const updateSubtitleScale = () => {
+    state.subtitleScale = normalizeSubtitleScale(Number(els.subtitleScale.value));
+    els.subtitleScale.value = state.subtitleScale;
+    els.subtitleScaleValue.textContent = `${Math.round(state.subtitleScale * 100)}%`;
+    return saveSettings();
+  };
+  els.subtitleScale.addEventListener("input", updateSubtitleScale);
+  els.subtitleScale.addEventListener("change", updateSubtitleScale);
+
   els.numPlaybacks.addEventListener("change", () => {
     const val = clamp(parseInt(els.numPlaybacks.value, 10), 1, 10, 3);
     state.numPlaybacks = val;
@@ -886,6 +956,12 @@ async function init() {
         targetLang: prev.targetLang || DEFAULT_SETTINGS.targetLang,
         sourceLang: prev.sourceLang || DEFAULT_SETTINGS.sourceLang,
         subtitlesPerLoop: prev.subtitlesPerLoop ?? DEFAULT_SETTINGS.subtitlesPerLoop,
+        subtitleScale: normalizeSubtitleScale(prev.subtitleScale),
+        mobileSubtitleBottomPct: typeof prev.mobileSubtitleBottomPct === "number" && Number.isFinite(prev.mobileSubtitleBottomPct)
+          ? clamp(prev.mobileSubtitleBottomPct, 4, 82, 12) : DEFAULT_SETTINGS.mobileSubtitleBottomPct,
+        mobileTabTopPct: typeof prev.mobileTabTopPct === "number" && Number.isFinite(prev.mobileTabTopPct)
+          ? clamp(prev.mobileTabTopPct, 12, 88, 50) : DEFAULT_SETTINGS.mobileTabTopPct,
+        hudMinimized: prev.hudMinimized === true,
         numPlaybacks: prev.numPlaybacks ?? DEFAULT_SETTINGS.numPlaybacks,
         playbacks: []
       };
@@ -935,8 +1011,7 @@ async function init() {
   syncFormFromState();
   syncTtsFormFromSettings();
   try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    activeTabId = typeof tab?.id === "number" ? tab.id : null;
+    activeTabId = await getTargetTabId();
   } catch (error) {
     console.error("Failed to identify active tab:", error);
   }

@@ -10,6 +10,10 @@ class PlayerElement {
     this.listeners = {};
     this.isConnected = false;
     this.parentElement = null;
+    this.style = {
+      setProperty(name, value) { this[name] = value; },
+      removeProperty(name) { delete this[name]; }
+    };
     const classes = new Set();
     this.classList = {
       add(name) { classes.add(name); },
@@ -29,13 +33,21 @@ class PlayerElement {
   }
   addEventListener(type, fn) { this.listeners[type] = fn; }
   setAttribute(name, value) { this[name] = value; }
-  dispatch(type) { return this.listeners[type]?.({ stopPropagation() {}, preventDefault() {} }); }
+  dispatch(type, props = {}) {
+    return this.listeners[type]?.({ stopPropagation() {}, preventDefault() {}, ...props });
+  }
+  getBoundingClientRect() { return { height: 400 }; }
 }
 
 function createHarness(options = {}) {
   const updates = [];
   const cacheWrites = [];
   const pageRequests = [];
+  const runtimeMessages = [];
+  const storageWrites = [];
+  let openSettings = async () => ({ ok: true });
+  let storageError = null;
+  let mobile = Boolean(options.mobile);
   let messageListener;
   let storageListener;
   let translate = async () => ({ ok: true, translations: {} });
@@ -65,7 +77,8 @@ function createHarness(options = {}) {
     addEventListener(type, listener) {
       if (type === "message") windowMessageListener = listener;
     },
-    matchMedia() { return { matches: Boolean(options.mobile) }; },
+    innerHeight: 600,
+    matchMedia() { return { matches: mobile }; },
     postMessage(message) {
       pageRequests.push(message);
       if (message.action === "FETCH_SOURCE_EVENTS" && fetchCaptions) {
@@ -81,6 +94,7 @@ function createHarness(options = {}) {
       }
     }
   };
+  if (options.pointer) window.PointerEvent = class {};
   const player = options.player ? new PlayerElement() : null;
   const documentElement = new PlayerElement();
   const document = {
@@ -97,6 +111,10 @@ function createHarness(options = {}) {
       getURL: value => value,
       onMessage: { addListener(listener) { messageListener = listener; } },
       async sendMessage(message) {
+        if (message.type === "YTLL_OPEN_SETTINGS") {
+          runtimeMessages.push(message);
+          return openSettings();
+        }
         if (message.type === "YTLL_TRANSCRIPT_UPDATED") updates.push(message);
         if (message.type === "YTLL_TRANSLATE_BATCH") return translate(message);
         if (message.type === "YTLL_VIDEO_CACHE_PUT") cacheWrites.push(message);
@@ -105,7 +123,13 @@ function createHarness(options = {}) {
       }
     },
     storage: {
-      local: { async get() { return stored; } },
+      local: {
+        async get() { return stored; },
+        async set(value) {
+          if (storageError) throw storageError;
+          storageWrites.push(structuredClone(value));
+        }
+      },
       onChanged: { addListener(listener) { storageListener = listener; } }
     }
   };
@@ -120,6 +144,7 @@ function createHarness(options = {}) {
     window,
     console,
     structuredClone,
+    btoa: text => Buffer.from(text, "binary").toString("base64"),
     setTimeout(callback, delay) { if (delay === 600) queueMicrotask(callback); return 1; },
     clearTimeout() {},
     setInterval() { return 1; },
@@ -155,13 +180,15 @@ function createHarness(options = {}) {
           videoCacheSuppressed = false;
           return saveVideoCache();
         },
-        initForCurrentVideo,
+        initForCurrentVideo, loadSettings,
         scheduleTranslationBatches, ensureDubPrefetchForCurrentBlock,
         failedBatches() { return Array.from(translationFailedBatches); },
         showDubFeedback,
         reloadGeneratedCaptions,
         reloadCaptionsForCurrentVideo,
         parseSrt, segmentRawEvents, renderCustomSubtitle,
+        ensureHudMounted,
+        settingsSnapshot() { return structuredClone(settings); },
         setLanguages(source, target) { settings.sourceLang = source; settings.targetLang = target; },
         setOverlay(overlay, source, target) {
           hud.subtitleOverlay = overlay;
@@ -180,16 +207,21 @@ function createHarness(options = {}) {
     updates,
     cacheWrites,
     pageRequests,
+    runtimeMessages,
+    storageWrites,
     video,
     window,
     player,
     documentElement,
+    setMobile(value) { mobile = value; },
     capture(payload) {
       return windowMessageListener({ source: window, data: {
         source: "yt-lang-loop-page", type: "TIMEDTEXT_CAPTURED", payload
       } });
     },
     setTranslate(fn) { translate = fn; },
+    setOpenSettings(fn) { openSettings = fn; },
+    setStorageError(error) { storageError = error; },
     setPageResult(result) { pageResult = result; },
     setFetchCaptions(fn) { fetchCaptions = fn; },
     setCachedVideo(value) { cachedVideo = value; },
@@ -272,6 +304,196 @@ test("subtitle overlay sets direction on both lines", () => {
   h.hooks.renderCustomSubtitle();
   assert.equal(source.dir, "ltr");
   assert.equal(target.dir, "rtl");
+});
+
+test("layout-only settings update subtitle scale and mobile positions without restarting playback", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.ensureHudMounted();
+  const overlay = h.player.children.find(child => child.id === "yt-lang-loop-subtitle");
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), subtitleScale: 1.35,
+    mobileSubtitleBottomPct: 28, mobileTabTopPct: 71 });
+  assert.equal(overlay.style["--ytll-sub-scale"], "1.35");
+  assert.equal(overlay.style.bottom, "28%");
+  assert.equal(root.style.top, "71%");
+  assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, 0);
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).cues.length, 1);
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), subtitleScale: 4, mobileSubtitleBottomPct: -10,
+    mobileTabTopPct: 100 });
+  assert.equal(overlay.style["--ytll-sub-scale"], "1.5");
+  assert.equal(overlay.style.bottom, "4%");
+  assert.equal(root.style.top, "88%");
+
+  h.setMobile(false);
+  h.hooks.ensureHudMounted();
+  h.hooks.renderCustomSubtitle();
+  assert.equal(overlay.style.bottom, undefined);
+  assert.equal(root.style.top, undefined);
+  assert.equal(overlay.style["--ytll-sub-scale"], "1.5");
+});
+
+test("desktop minimize button persists its state and updates accessible controls", async () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.ensureHudMounted();
+  const root = h.player.children.find(child => child.id === "yt-lang-loop-hud");
+  const button = root.children.find(child => child.className === "ytll-minimize-btn");
+  assert.equal(button.textContent, "−");
+  assert.equal(button["aria-expanded"], "true");
+  await button.dispatch("click");
+  assert.equal(root.classList.contains("ytll-minimized"), true);
+  assert.equal(button.textContent, "+");
+  assert.equal(button.title, "Expand loop controls");
+  assert.equal(button["aria-label"], "Expand loop controls");
+  assert.equal(button["aria-expanded"], "false");
+  assert.equal(h.storageWrites.at(-1).settings.hudMinimized, true);
+  await button.dispatch("click");
+  assert.equal(root.classList.contains("ytll-minimized"), false);
+  assert.equal(button.textContent, "−");
+  assert.equal(button["aria-expanded"], "true");
+  assert.equal(h.storageWrites.at(-1).settings.hudMinimized, false);
+  assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, 0);
+});
+
+test("external minimize changes update the HUD without resetting captions or playback", async () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.ensureHudMounted();
+  const root = h.player.children.find(child => child.id === "yt-lang-loop-hud");
+  const button = root.children.find(child => child.className === "ytll-minimize-btn");
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), hudMinimized: true });
+  assert.equal(root.classList.contains("ytll-minimized"), true);
+  assert.equal(button.textContent, "+");
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).cues.length, 1);
+  assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, 0);
+});
+
+test("saved minimize state is applied when the HUD is first mounted", async () => {
+  const h = createHarness({ player: true });
+  h.setStored({ settings: { hudMinimized: true } });
+  await h.hooks.loadSettings();
+  h.hooks.ensureHudMounted();
+  const root = h.player.children.find(child => child.id === "yt-lang-loop-hud");
+  assert.equal(root.classList.contains("ytll-minimized"), true);
+  assert.equal(root.children.find(child => child.className === "ytll-minimize-btn").textContent, "+");
+});
+
+test("mobile Settings button opens settings and reports failures", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.ensureHudMounted();
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const actions = root.children.find(child => child.className === "ytll-actions");
+  const button = actions.children.find(child => child.className === "ytll-mobile-only");
+  assert.equal(button.textContent, "Settings");
+  await button.dispatch("click");
+  assert.deepEqual(plain(h.runtimeMessages), [{ type: "YTLL_OPEN_SETTINGS" }]);
+  h.setOpenSettings(async () => ({ ok: false, reason: "Cannot open settings tab" }));
+  await button.dispatch("click");
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).dubError,
+    "AI Dub: Cannot open settings tab");
+  h.setOpenSettings(async () => { throw new Error("Extension disconnected"); });
+  await button.dispatch("click");
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).dubError,
+    "AI Dub: Extension disconnected");
+});
+
+test("minimize persistence errors are shown to the user", async () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.setStorageError(new Error("Storage unavailable"));
+  const root = h.player.children.find(child => child.id === "yt-lang-loop-hud");
+  await root.children.find(child => child.className === "ytll-minimize-btn").dispatch("click");
+  assert.match((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).dubError, /Storage unavailable/);
+});
+
+test("subtitle pointer drag persists a clamped position without ticker redraw undoing it", () => {
+  const h = createHarness({ player: true, mobile: true, pointer: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.ensureHudMounted();
+  const overlay = h.player.children.find(child => child.id === "yt-lang-loop-subtitle");
+  let stoppedClick = false;
+  overlay.dispatch("click", { stopPropagation() { stoppedClick = true; } });
+  assert.equal(stoppedClick, true);
+  overlay.dispatch("pointerdown", { pointerId: 1, clientY: 200, button: 0 });
+  overlay.dispatch("pointermove", { pointerId: 2, clientY: 50 });
+  assert.equal(overlay.style.bottom, "12%");
+  overlay.dispatch("pointermove", { pointerId: 1, clientY: 100 });
+  assert.equal(overlay.style.bottom, "37%");
+  h.hooks.renderCustomSubtitle();
+  assert.equal(overlay.style.bottom, "37%");
+  overlay.dispatch("pointerup", { pointerId: 1 });
+  assert.equal(h.storageWrites.at(-1).settings.mobileSubtitleBottomPct, 37);
+  overlay.dispatch("pointerdown", { pointerId: 3, clientY: 200, button: 0 });
+  overlay.dispatch("pointermove", { pointerId: 3, clientY: -1000 });
+  overlay.dispatch("pointercancel", { pointerId: 3 });
+  assert.equal(h.storageWrites.at(-1).settings.mobileSubtitleBottomPct, 82);
+  assert.equal(overlay.style.bottom, "82%");
+});
+
+test("mobile Loop tab supports drag without swallowing later taps", () => {
+  const h = createHarness({ player: true, mobile: true, pointer: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.ensureHudMounted();
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const tab = root.children[0];
+  tab.dispatch("pointerdown", { pointerId: 1, clientY: 300, button: 0 });
+  tab.dispatch("pointerup", { pointerId: 1 });
+  tab.dispatch("click", { detail: 1 });
+  assert.equal(root.classList.contains("ytll-mobile-open"), true);
+  assert.equal(h.storageWrites.length, 0);
+
+  tab.dispatch("pointerdown", { pointerId: 2, clientY: 300, button: 0 });
+  tab.dispatch("pointermove", { pointerId: 2, clientY: 420 });
+  assert.equal(root.style.top, "70%");
+  h.hooks.ensureHudMounted();
+  assert.equal(root.style.top, "70%");
+  tab.dispatch("pointerup", { pointerId: 2 });
+  assert.equal(h.storageWrites.at(-1).settings.mobileTabTopPct, 70);
+  tab.dispatch("click", { detail: 1 });
+  assert.equal(root.classList.contains("ytll-mobile-open"), true);
+  tab.dispatch("pointerdown", { pointerId: 3, clientY: 420, button: 0 });
+  tab.dispatch("pointerup", { pointerId: 3 });
+  tab.dispatch("click", { detail: 1 });
+  assert.equal(root.classList.contains("ytll-mobile-open"), false);
+
+  tab.dispatch("pointerdown", { pointerId: 4, clientY: 420, button: 0 });
+  tab.dispatch("pointermove", { pointerId: 4, clientY: -1000 });
+  tab.dispatch("pointerup", { pointerId: 4 });
+  tab.dispatch("pointerdown", { pointerId: 5, clientY: 200, button: 0 });
+  tab.dispatch("pointerup", { pointerId: 5 });
+  tab.dispatch("click", { detail: 1 });
+  assert.equal(root.classList.contains("ytll-mobile-open"), true);
+  assert.equal(h.storageWrites.at(-1).settings.mobileTabTopPct, 12);
+});
+
+test("touch fallback drags subtitles and ignores gestures on desktop", () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.ensureHudMounted();
+  const overlay = h.player.children.find(child => child.id === "yt-lang-loop-subtitle");
+  const touch = (y, id = 5) => ({ identifier: id, clientY: y });
+  overlay.dispatch("touchstart", { changedTouches: [touch(200)] });
+  overlay.dispatch("touchmove", { touches: [touch(160)] });
+  overlay.dispatch("touchend", { changedTouches: [touch(160)] });
+  assert.equal(h.storageWrites.at(-1).settings.mobileSubtitleBottomPct, 22);
+  h.setMobile(false);
+  h.hooks.ensureHudMounted();
+  h.hooks.renderCustomSubtitle();
+  overlay.dispatch("touchstart", { changedTouches: [touch(200)] });
+  overlay.dispatch("touchmove", { touches: [touch(100)] });
+  overlay.dispatch("touchend", { changedTouches: [touch(100)] });
+  assert.equal(h.storageWrites.length, 1);
+  assert.equal(overlay.style.bottom, undefined);
 });
 
 test("captured timedtext only populates the configured source language", async () => {

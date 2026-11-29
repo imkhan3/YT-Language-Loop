@@ -705,12 +705,18 @@ async function synthesizeBatchCached(items, voice) {
   }
 }
 
-browser.runtime.onMessage.addListener(async message => {
+browser.runtime.onMessage.addListener(async (message, sender) => {
   if (!message || typeof message.type !== "string") {
     return undefined;
   }
 
   try {
+    if (message.type === "YTLL_OPEN_SETTINGS") {
+      const tabId = sender?.tab?.id;
+      const suffix = Number.isInteger(tabId) ? `?tabId=${tabId}` : "";
+      await browser.tabs.create({ url: browser.runtime.getURL(`popup.html${suffix}`) });
+      return { ok: true };
+    }
     if (message.type === "YTLL_TTS_SYNTHESIZE") {
       if (typeof message.text !== "string" || !message.text.trim()) {
         throw new Error("TTS text must not be empty.");
