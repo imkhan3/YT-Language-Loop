@@ -24,6 +24,7 @@
     overflowBehavior: "speedup"
   };
   const TRANSLATION_BATCH_SIZE = 25;
+  const RTL_LANGS = ["ar", "he", "fa", "ur"];
 
   let settings = structuredClone(DEFAULT_SETTINGS);
   let ttsSettings = { ...DEFAULT_TTS_SETTINGS };
@@ -164,8 +165,13 @@
     } catch (err) {
       console.error("[YT Lang Loop] Failed to load caption languages:", err);
     }
+    const previousVoice = getActiveAzureVoice();
     settings.sourceLang = sourceLang;
     settings.targetLang = targetLang;
+    if (previousVoice !== getActiveAzureVoice()) {
+      stopDubPlayback();
+      clearDubAudioUrls();
+    }
     return { sourceLang, targetLang };
   }
 
@@ -193,8 +199,7 @@
       payload?.videoId === currentVideoId &&
       !usingSrt &&
       cues.length === 0 &&
-      (matchesLanguageCode(payload.lang, settings.targetLang) ||
-        matchesLanguageCode(payload.lang, settings.sourceLang))
+      (!settings.sourceLang || matchesLanguageCode(payload.lang, settings.sourceLang))
     ) {
       let segmented = [];
       try {
@@ -362,7 +367,7 @@
           }
         }
         for (let i = 0; i < current.length; i++) {
-          if (cutIndex < 0 && /[,;，；、]$/.test(current[i].text.trim()) && i < current.length - 1) {
+          if (cutIndex < 0 && /[,;，；、،؛]$/.test(current[i].text.trim()) && i < current.length - 1) {
             cutIndex = i + 1;
           }
         }
@@ -386,7 +391,7 @@
       if (duration >= 8) {
         let cutIndex = -1;
         for (let i = 0; i < current.length; i++) {
-          if (/[,;，；、]$/.test(current[i].text.trim()) && i < current.length - 1) {
+          if (/[,;，；、،؛]$/.test(current[i].text.trim()) && i < current.length - 1) {
             cutIndex = i + 1;
           }
         }
@@ -461,25 +466,20 @@
 
     return normalizeCues(
       groups.map((group) => {
-        const targetLang = settings.targetLang || "";
-        const targetScriptCues = ["ar", "he", "fa", "ur"].includes(targetLang)
+        const targetIsRtl = RTL_LANGS.includes(settings.targetLang);
+        const sourceIsRtl = RTL_LANGS.includes(settings.sourceLang);
+        const rtlScriptCues = targetIsRtl !== sourceIsRtl
           ? group.cues.filter((cue) => /[\u0590-\u08FF]/.test(cue.text))
-          : [];
-        const sourceScriptCues = targetScriptCues.length > 0
-          ? group.cues.filter((cue) => !targetScriptCues.includes(cue))
           : [];
         let sourceText;
         let targetText;
 
-        if (group.cues.length > 1 && targetScriptCues.length === 0) {
-          sourceText = group.cues[0].text;
-          targetText = group.cues[1].text;
-          for (const cue of group.cues.slice(2)) {
-            targetText += `\n${cue.text}`;
-          }
-        } else if (targetScriptCues.length > 0) {
-          sourceText = sourceScriptCues.map((cue) => cue.text).join("\n");
-          targetText = targetScriptCues.map((cue) => cue.text).join("\n");
+        if (targetIsRtl !== sourceIsRtl && (sourceIsRtl || rtlScriptCues.length > 0)) {
+          const rtlText = rtlScriptCues.map((cue) => cue.text).join("\n");
+          const otherText = group.cues.filter((cue) => !rtlScriptCues.includes(cue))
+            .map((cue) => cue.text).join("\n");
+          sourceText = sourceIsRtl ? rtlText : otherText;
+          targetText = targetIsRtl ? rtlText : otherText;
         } else {
           sourceText = group.cues[0].text;
           targetText = group.cues.slice(1).map((cue) => cue.text).join("\n");
@@ -1251,8 +1251,16 @@
     }
   }
 
+  function getActiveAzureVoice() {
+    const voices = ttsSettings.voicesByLang;
+    const languageVoice = voices && Object.prototype.hasOwnProperty.call(voices, settings.targetLang)
+      ? voices[settings.targetLang]
+      : "";
+    return ttsSettings.azureVoice || languageVoice || DEFAULT_TTS_SETTINGS.azureVoice;
+  }
+
   function makeDubCueKey(cue, cueIdx, text) {
-    return `${currentVideoId}::${ttsSettings.azureVoice}::${cueIdx}::${cue.start}::${text}`;
+    return `${currentVideoId}::${getActiveAzureVoice()}::${cueIdx}::${cue.start}::${text}`;
   }
 
   function audioBase64ToBlob(audioBase64, mimeType) {
@@ -1423,7 +1431,7 @@
     const result = await browser.runtime.sendMessage({
       type: "YTLL_TTS_SYNTHESIZE",
       text: entry.text,
-      voice: ttsSettings.azureVoice
+      voice: getActiveAzureVoice()
     });
     if (!result?.ok || !result.audioBase64) {
       throw new Error(result?.reason || "Could not synthesize this cue.");
@@ -1439,7 +1447,7 @@
       const result = await browser.runtime.sendMessage({
         type: "YTLL_TTS_SYNTHESIZE_BATCH",
         items: activeEntries.map(entry => ({ key: entry.key, text: entry.text })),
-        voice: ttsSettings.azureVoice
+        voice: getActiveAzureVoice()
       });
       if (!result?.ok) throw new Error(result?.reason || "Could not synthesize these cues.");
       if (generation !== dubCacheGeneration || videoId !== currentVideoId) return;
@@ -1475,7 +1483,7 @@
             text: entry.text,
             audioBase64,
             mimeType: "audio/wav",
-            voice: ttsSettings.azureVoice
+            voice: getActiveAzureVoice()
           }).then(cacheResult => {
             if (!cacheResult?.ok) throw new Error(cacheResult?.reason || "Could not persist split cue audio.");
           }).catch(error => {
@@ -1601,7 +1609,7 @@
         dubAudioUrls.delete(key);
       }
     }
-    const signature = `${currentVideoId}:${currentBlockIdx}:${ttsSettings.azureVoice}:${activeCueIdx}`;
+    const signature = `${currentVideoId}:${currentBlockIdx}:${getActiveAzureVoice()}:${activeCueIdx}`;
     const currentBlock = blocks[currentBlockIdx];
     const hasMissingTargetText = usingSrt && currentBlock &&
       cues.slice(currentBlock.subStartNum - 1, currentBlock.subEndNum).some(cue => !cueTargetText(cue));
@@ -2273,9 +2281,8 @@
     const subMode = getPassConfig(currentPassIdx).subMode;
     const targetLine = hud.subtitleTargetLine;
     const sourceLine = hud.subtitleSourceLine;
-    targetLine.dir = ["ar", "he", "fa", "ur"].includes(settings.targetLang)
-      ? "rtl"
-      : "ltr";
+    targetLine.dir = RTL_LANGS.includes(settings.targetLang) ? "rtl" : "ltr";
+    sourceLine.dir = RTL_LANGS.includes(settings.sourceLang) ? "rtl" : "ltr";
     if (!hasCustomOverlaySubs() || !settings.enabled || !video || subMode === "off") {
       targetLine.hidden = true;
       sourceLine.hidden = true;
@@ -2999,6 +3006,11 @@
 
   function normalizeTtsSettings(value) {
     const stored = value && typeof value === "object" ? value : {};
+    const voices = stored.voicesByLang;
+    const prototype = voices && typeof voices === "object" ? Object.getPrototypeOf(voices) : undefined;
+    const voicesByLang = prototype === null || (prototype && Object.getPrototypeOf(prototype) === null)
+      ? Object.fromEntries(Object.entries(voices).filter(([, voice]) => typeof voice === "string"))
+      : undefined;
     const geminiApiKey =
       typeof stored.geminiApiKey === "string" ? stored.geminiApiKey :
       typeof stored.geminiKey === "string" ? stored.geminiKey :
@@ -3010,7 +3022,9 @@
       geminiApiKey,
       azureKey: typeof stored.azureKey === "string" ? stored.azureKey : DEFAULT_TTS_SETTINGS.azureKey,
       azureRegion: typeof stored.azureRegion === "string" ? stored.azureRegion : DEFAULT_TTS_SETTINGS.azureRegion,
-      azureVoice: typeof stored.azureVoice === "string" ? stored.azureVoice : DEFAULT_TTS_SETTINGS.azureVoice,
+      azureVoice: typeof stored.azureVoice === "string" ? stored.azureVoice :
+        voicesByLang ? "" : DEFAULT_TTS_SETTINGS.azureVoice,
+      ...(voicesByLang ? { voicesByLang } : {}),
       overflowBehavior: ["speedup", "pause"].includes(stored.overflowBehavior)
         ? stored.overflowBehavior
         : DEFAULT_TTS_SETTINGS.overflowBehavior
@@ -3187,12 +3201,12 @@
     if (changes.ttsSettings) {
       lastAppliedPassConfig = null;
       passConfigRevision++;
-      const previousVoice = ttsSettings.azureVoice;
+      const previousVoice = getActiveAzureVoice();
       const previousGeminiKey = ttsSettings.geminiApiKey;
       ttsSettings = normalizeTtsSettings(changes.ttsSettings.newValue);
       lastMissingKeyNotice = "";
       stopDubPlayback();
-      if (previousVoice !== ttsSettings.azureVoice) clearDubAudioUrls();
+      if (previousVoice !== getActiveAzureVoice()) clearDubAudioUrls();
       if (ttsSettings.geminiApiKey.trim() && ttsSettings.geminiApiKey !== previousGeminiKey) {
         scheduleTranslationBatches();
       }
@@ -3218,8 +3232,13 @@
     const prevSource = settings.sourceLang;
     const prevSize = settings.subtitlesPerLoop;
     const prevEnabled = settings.enabled;
+    const previousVoice = getActiveAzureVoice();
 
     settings = { ...structuredClone(DEFAULT_SETTINGS), ...changes.settings.newValue };
+    if (previousVoice !== getActiveAzureVoice()) {
+      stopDubPlayback();
+      clearDubAudioUrls();
+    }
     syncLoopTickerState();
 
     const video = getVideoElement();

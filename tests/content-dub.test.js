@@ -160,7 +160,9 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
           waitingForDubBuffer = waitBuffer;
           syncLoopTickerState();
         },
-        normalizeTtsSettings,
+        normalizeTtsSettings, getActiveAzureVoice,
+        setNormalizedTts(value) { ttsSettings = normalizeTtsSettings(value); },
+        setManualSrt(value) { usingSrt = value; },
         addUrl(index, url) {
           const cue = cues[index];
           dubAudioUrls.set(makeDubCueKey(cue, index, cueTargetText(cue)), url);
@@ -354,6 +356,48 @@ test("normalizes the legacy Gemini key without retaining the obsolete property",
   const normalized = h.hooks.normalizeTtsSettings({ geminiKey: "legacy" });
   assert.equal(normalized.geminiApiKey, "legacy");
   assert.equal("geminiKey" in normalized, false);
+});
+
+test("per-language voices are filtered, selected, and invalidate cached audio when changed", () => {
+  const h = createHarness();
+  const cues = [{ start: 0, end: 2, sourceText: "source", targetText: "target" }];
+  const voices = { ar: "ar-SA-HamedNeural", en: "en-US-AndrewNeural", invalid: 42 };
+  const normalized = h.hooks.normalizeTtsSettings({ geminiKey: "legacy", voicesByLang: voices });
+  assert.equal(normalized.geminiApiKey, "legacy");
+  assert.deepEqual(JSON.parse(JSON.stringify(normalized.voicesByLang)), {
+    ar: voices.ar, en: voices.en
+  });
+  assert.equal("voicesByLang" in h.hooks.normalizeTtsSettings({ voicesByLang: [] }), false);
+  assert.equal(h.hooks.normalizeTtsSettings({}).azureVoice, "ar-SA-HamedNeural");
+
+  h.hooks.setup({ enabled: false, targetLang: "ar" }, {}, cues);
+  h.hooks.setManualSrt(true);
+  h.hooks.setNormalizedTts({ voicesByLang: voices });
+  assert.equal(h.hooks.getActiveAzureVoice(), voices.ar);
+  h.hooks.addUrl(0, "blob:first");
+  h.changeTts({ voicesByLang: { ...voices, ar: "ar-SA-ZariyahNeural" } });
+  assert.equal(h.hooks.getActiveAzureVoice(), "ar-SA-ZariyahNeural");
+  assert.deepEqual(h.revokedUrls, ["blob:first"]);
+  h.hooks.addUrl(0, "blob:second");
+  h.changeSettings({ enabled: false, sourceLang: "ar", targetLang: "en" });
+  assert.equal(h.hooks.getActiveAzureVoice(), voices.en);
+  assert.deepEqual(h.revokedUrls, ["blob:first", "blob:second"]);
+  h.changeTts({ azureVoice: "en-GB-SoniaNeural", voicesByLang: voices });
+  assert.equal(h.hooks.getActiveAzureVoice(), "en-GB-SoniaNeural");
+});
+
+test("dub synthesis requests use the effective per-language voice", async () => {
+  const h = createHarness();
+  h.hooks.setup({ targetLang: "en", playbacks: passes }, {}, [
+    { start: 0, end: 2, sourceText: "مرحبا", targetText: "Hello" }
+  ]);
+  h.hooks.setNormalizedTts({
+    dubMode: "force", azureKey: "key", voicesByLang: { en: "en-US-AndrewNeural" }
+  });
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  await h.message({ type: "YTLL_TTS_CACHE_CLEARED" });
+  const request = h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH");
+  assert.equal(request.voice, "en-US-AndrewNeural");
 });
 
 test("clearing audio cache revokes in-memory audio and restarts prefetch", async () => {

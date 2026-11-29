@@ -87,14 +87,26 @@
           <input type="text" id="azureRegion" placeholder="eastus" autocomplete="off" />
         </div>
         <div class="field">
-          <label for="azureVoice">Fusha Voice</label>
+          <label for="azureVoice">TTS Voice</label>
           <select id="azureVoice">
-            <option value="ar-SA-HamedNeural">Arabic (Saudi Arabia) - Hamed</option>
-            <option value="ar-SA-ZariyahNeural">Arabic (Saudi Arabia) - Zariyah</option>
-            <option value="ar-AE-HamdanNeural">Arabic (UAE) - Hamdan</option>
-            <option value="ar-AE-FatimaNeural">Arabic (UAE) - Fatima</option>
-            <option value="ar-JO-TaimNeural">Arabic (Jordan) - Taim</option>
-            <option value="ar-JO-SanaNeural">Arabic (Jordan) - Sana</option>
+            <optgroup label="Arabic">
+              <option value="ar-SA-HamedNeural">Arabic (Saudi Arabia) - Hamed</option>
+              <option value="ar-SA-ZariyahNeural">Arabic (Saudi Arabia) - Zariyah</option>
+              <option value="ar-AE-HamdanNeural">Arabic (UAE) - Hamdan</option>
+              <option value="ar-AE-FatimaNeural">Arabic (UAE) - Fatima</option>
+              <option value="ar-JO-TaimNeural">Arabic (Jordan) - Taim</option>
+              <option value="ar-JO-SanaNeural">Arabic (Jordan) - Sana</option>
+            </optgroup>
+            <optgroup label="English">
+              <option value="en-US-AndrewNeural">English (US) - Andrew</option>
+              <option value="en-US-AvaNeural">English (US) - Ava</option>
+              <option value="en-US-BrianNeural">English (US) - Brian</option>
+              <option value="en-US-EmmaNeural">English (US) - Emma</option>
+              <option value="en-US-JennyNeural">English (US) - Jenny</option>
+              <option value="en-GB-RyanNeural">English (UK) - Ryan</option>
+              <option value="en-GB-SoniaNeural">English (UK) - Sonia</option>
+              <option value="en-US-AndrewMultilingualNeural">English (US) - Andrew Multilingual</option>
+            </optgroup>
             <option value="custom">Custom voice name…</option>
           </select>
           <input type="text" id="customAzureVoice" placeholder="Azure voice name" autocomplete="off" hidden />

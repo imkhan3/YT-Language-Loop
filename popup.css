@@ -223,7 +223,8 @@ main.disabled {
   margin-top: 3px;
 }
 
-.transcript-target[dir="rtl"] {
+.transcript-target[dir="rtl"],
+.transcript-source[dir="rtl"] {
   text-align: right;
 }
 

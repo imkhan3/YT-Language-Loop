@@ -48,6 +48,14 @@ function extractGeminiText(data) {
   throw new Error("Gemini returned no translated text.");
 }
 
+function getTranslationStyleInstruction(targetLang) {
+  const language = targetLang.trim();
+  const normalized = language.toLowerCase();
+  return normalized === "ar" || normalized.startsWith("ar-")
+    ? "Use natural Modern Standard Arabic where appropriate."
+    : `Use natural, idiomatic ${language} suitable for spoken subtitles.`;
+}
+
 async function requestGeminiTranslation(text, sourceLang, targetLang, apiKey, model, contextSentences = []) {
   validateGeminiSettings(apiKey, model);
   if (typeof text !== "string" || !text.trim()) {
@@ -64,7 +72,7 @@ async function requestGeminiTranslation(text, sourceLang, targetLang, apiKey, mo
   const prompt =
     `Translate the following text from ${sourceLang.trim()} to ${targetLang.trim()}.\n` +
     contextBlock +
-    "Use natural Modern Standard Arabic where appropriate. Return only the translation, with no notes or quotations.\n\n" +
+    `${getTranslationStyleInstruction(targetLang)} Return only the translation, with no notes or quotations.\n\n` +
     text.trim();
 
   const modelName = encodeURIComponent(model.trim());
@@ -132,7 +140,7 @@ async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiK
   const prompt =
     `Translate each subtitle cue in the JSON array from ${sourceLang.trim()} to ${targetLang.trim()}.\n` +
     firstContext +
-    "Use natural Modern Standard Arabic where appropriate. Keep each translation aligned 1-to-1 with its id.\n" +
+    `${getTranslationStyleInstruction(targetLang)} Keep each translation aligned 1-to-1 with its id.\n` +
     'Return ONLY a JSON array of objects in the form [{"id": 0, "translation": "..."}].\n\n' +
     JSON.stringify(payloadItems);
 
@@ -350,11 +358,24 @@ function escapeXml(text) {
     .replace(/'/g, "&apos;");
 }
 
+function getVoiceLocale(voice) {
+  const match = String(voice || "").match(/^[a-z]{2,3}-[A-Z]{2}/);
+  return match ? match[0] : "ar-SA";
+}
+
+function getTestPhraseForVoice(voice) {
+  const normalized = String(voice || "").trim().toLowerCase();
+  if (normalized.startsWith("en-")) return "Hello, this is a test of the English dubbing voice.";
+  if (normalized.startsWith("ar-")) return TTS_TEST_PHRASE;
+  return "Hello, this is a test of the dubbing voice.";
+}
+
 function textToInnerSsml(text, voice) {
   const cleaned = cleanText(text);
   if (!/[\p{L}\p{N}]/u.test(cleaned)) return "";
 
-  if (!voice.toLowerCase().includes("multilingual")) {
+  const normalizedVoice = voice.toLowerCase();
+  if (!normalizedVoice.includes("multilingual") || normalizedVoice.startsWith("en-")) {
     return escapeXml(cleaned);
   }
 
@@ -368,7 +389,7 @@ function textToInnerSsml(text, voice) {
 function textToSsml(text, voice) {
   const inner = textToInnerSsml(text, voice);
   if (!inner) return "";
-  return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="ar-SA"><voice name="${escapeXml(voice)}">${inner}</voice></speak>`;
+  return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${escapeXml(getVoiceLocale(voice))}"><voice name="${escapeXml(voice)}">${inner}</voice></speak>`;
 }
 
 function itemsToBatchSsml(texts, voice) {
@@ -378,7 +399,7 @@ function itemsToBatchSsml(texts, voice) {
     if (!inner) return "";
     segments.push(inner);
   }
-  return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="ar-SA"><voice name="${escapeXml(voice)}">${segments.join(` ${BATCH_SSML_BREAK} `)}</voice></speak>`;
+  return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${escapeXml(getVoiceLocale(voice))}"><voice name="${escapeXml(voice)}">${segments.join(` ${BATCH_SSML_BREAK} `)}</voice></speak>`;
 }
 
 function validateVoice(voice) {
@@ -651,7 +672,7 @@ browser.runtime.onMessage.addListener(async message => {
     }
     if (message.type === "YTLL_TTS_TEST") {
       const { azureKey, azureRegion, azureVoice } = message;
-      const audio = await requestSpeech(TTS_TEST_PHRASE, azureKey, azureRegion, azureVoice);
+      const audio = await requestSpeech(getTestPhraseForVoice(azureVoice), azureKey, azureRegion, azureVoice);
       return { ok: true, audioBase64: toBase64(audio), mimeType: "audio/mpeg" };
     }
     if (message.type === "YTLL_TTS_CLEAR_CACHE") {

@@ -205,6 +205,14 @@
 }
 
 #yt-lang-loop-subtitle > .ytll-subtitle-source-line {
-  direction: ltr;
   font-family: Arial, Tahoma, sans-serif;
+}
+
+#yt-lang-loop-subtitle > .ytll-subtitle-source-line[dir="rtl"] {
+  font-family: "Noto Naskh Arabic", "Noto Sans Arabic", Tahoma, Arial, sans-serif;
+  line-height: 1.7;
+}
+
+#yt-lang-loop-subtitle > .ytll-subtitle-source-line[dir="ltr"] {
+  direction: ltr;
 }

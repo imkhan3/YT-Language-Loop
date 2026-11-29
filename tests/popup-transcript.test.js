@@ -9,6 +9,7 @@ class Element {
     this.children = [];
     this.listeners = {};
     this.textContent = "";
+    this.value = "";
     this.open = false;
     this.scrollCount = 0;
     const classes = new Set();
@@ -27,12 +28,15 @@ class Element {
   append(...children) { this.children.push(...children); }
   appendChild(child) { this.children.push(child); }
   replaceChildren(...children) { this.children = children; }
+  setAttribute(name, value) { this[name] = value; }
   scrollIntoView() { this.scrollCount++; }
 }
 
-function createHarness() {
+function createHarness(initialStored = {}, initialize = false) {
   const elements = new Map();
   const sent = [];
+  const writes = [];
+  const stored = structuredClone(initialStored);
   let onMessage;
   let timer = null;
   let onGetTranscript = async () => ({ ok: true, videoId: "", cues: [] });
@@ -41,12 +45,28 @@ function createHarness() {
       if (!elements.has(id)) elements.set(id, new Element());
       return elements.get(id);
     },
-    createElement() { return new Element(); }
+    createElement() { return new Element(); },
+    createDocumentFragment() { return new Element(); }
   };
+  const voiceOptions = fs.readFileSync(path.join(__dirname, "..", "popup.html"), "utf8")
+    .match(/<select id="azureVoice">([\s\S]*?)<\/select>/)[1];
+  document.getElementById("azureVoice").options = Array.from(
+    voiceOptions.matchAll(/<option value="([^"]+)">/g), match => ({ value: match[1] })
+  );
   const browser = {
     runtime: {
       onMessage: { addListener(listener) { onMessage = listener; } },
       async sendMessage(message) { sent.push(message); return { ok: true }; }
+    },
+    storage: {
+      local: {
+        async get() { return structuredClone(stored); },
+        async set(value) {
+          const snapshot = structuredClone(value);
+          Object.assign(stored, snapshot);
+          writes.push(snapshot);
+        }
+      }
     },
     tabs: {
       async query() { return [{ id: 7 }]; },
@@ -72,17 +92,19 @@ function createHarness() {
   const source = fs.readFileSync(path.join(__dirname, "..", "popup.js"), "utf8")
     .replace(/init\(\);\s*$/, `
       globalThis.testHooks = {
-        bindEvents, renderTranscript, refreshTranscript,
+        bindEvents, renderTranscript, refreshTranscript, init,
         setTab(id) { activeTabId = id; }
       };
     `);
   vm.runInNewContext(source, context);
   context.testHooks.setTab(7);
-  context.testHooks.bindEvents();
+  if (!initialize) context.testHooks.bindEvents();
   return {
     hooks: context.testHooks,
     element: id => elements.get(id),
     sent,
+    stored,
+    writes,
     message: (payload, tabId) => onMessage(payload, { tab: { id: tabId } }),
     setGetTranscript(fn) { onGetTranscript = fn; },
     hasTimer: () => timer !== null
@@ -116,6 +138,81 @@ test("renders safe cue text, progress, direction, blocks, and seeks", async () =
   assert.equal(items[2].classList.contains("block-start"), true);
   await items[1].dispatch("click");
   assert.equal(h.sent.find(message => message.type === "YTLL_SEEK_TO_TIME").time, 65);
+});
+
+test("transcript source direction follows its language, including on updates", () => {
+  const h = createHarness();
+  const data = { ...payload(), sourceLang: "ar-SA", targetLang: "en" };
+  h.hooks.renderTranscript(data);
+  const [item] = h.element("transcriptList").children;
+  assert.equal(item.children[1].dir, "rtl");
+  assert.equal(item.children[2].dir, "auto");
+  data.sourceLang = "en";
+  data.targetLang = "ar";
+  h.hooks.renderTranscript(data);
+  assert.equal(item.children[1].dir, "auto");
+  assert.equal(item.children[2].dir, "rtl");
+});
+
+test("switching target languages restores saved preset and custom voices", async () => {
+  const h = createHarness({
+    settings: { targetLang: "ar" },
+    ttsSettings: { azureVoice: "ar-SA-ZariyahNeural" }
+  }, true);
+  await h.hooks.init();
+  assert.equal(h.element("azureVoice").value, "ar-SA-ZariyahNeural");
+  h.element("targetLang").value = "en";
+  await h.element("targetLang").dispatch("change");
+  assert.equal(h.element("azureVoice").value, "en-US-AndrewNeural");
+  assert.equal(h.stored.settings.targetLang, "en");
+  assert.equal(h.stored.ttsSettings.azureVoice, "en-US-AndrewNeural");
+  assert.equal(h.stored.ttsSettings.voicesByLang.ar, "ar-SA-ZariyahNeural");
+  assert.ok(h.writes.at(-1).settings && h.writes.at(-1).ttsSettings);
+
+  h.element("azureVoice").value = "custom";
+  h.element("customAzureVoice").value = "en-GB-CustomNeural";
+  h.element("customAzureVoice").dispatch("change");
+  h.element("targetLang").value = "ar";
+  await h.element("targetLang").dispatch("change");
+  assert.equal(h.element("azureVoice").value, "ar-SA-ZariyahNeural");
+  h.element("targetLang").value = "en";
+  await h.element("targetLang").dispatch("change");
+  assert.equal(h.element("azureVoice").value, "custom");
+  assert.equal(h.element("customAzureVoice").value, "en-GB-CustomNeural");
+  assert.equal(h.stored.ttsSettings.azureVoice, "en-GB-CustomNeural");
+  await h.element("resetBtn").dispatch("click");
+  assert.equal(h.stored.settings.targetLang, "ar");
+  assert.equal(h.element("azureVoice").value, "ar-SA-ZariyahNeural");
+  assert.equal(h.stored.ttsSettings.voicesByLang.en, "en-GB-CustomNeural");
+});
+
+test("initialization loads voice maps and seeds legacy voices for the stored target", async () => {
+  const legacy = createHarness({
+    settings: { targetLang: "en" },
+    ttsSettings: { azureVoice: "en-US-JennyNeural" }
+  }, true);
+  await legacy.hooks.init();
+  legacy.element("targetLang").value = "ar";
+  await legacy.element("targetLang").dispatch("change");
+  legacy.element("targetLang").value = "en";
+  await legacy.element("targetLang").dispatch("change");
+  assert.equal(legacy.element("azureVoice").value, "en-US-JennyNeural");
+
+  const saved = createHarness({
+    settings: { targetLang: "en" },
+    ttsSettings: { voicesByLang: { en: "en-US-AvaNeural", ar: "ar-AE-FatimaNeural", fr: 42 } }
+  }, true);
+  await saved.hooks.init();
+  assert.equal(saved.element("azureVoice").value, "en-US-AvaNeural");
+  saved.element("targetLang").value = "ar";
+  await saved.element("targetLang").dispatch("change");
+  assert.equal(saved.element("azureVoice").value, "ar-AE-FatimaNeural");
+  assert.equal("fr" in saved.stored.ttsSettings.voicesByLang, false);
+
+  const fresh = createHarness({ settings: { targetLang: "en" } }, true);
+  await fresh.hooks.init();
+  assert.equal(fresh.element("azureVoice").value, "en-US-AndrewNeural");
+  assert.equal(fresh.stored.ttsSettings.azureVoice, "en-US-AndrewNeural");
 });
 
 test("accepts only active-tab updates and preserves the user's scroll position", () => {

@@ -105,7 +105,17 @@ function createHarness() {
         },
         initForCurrentVideo,
         reloadGeneratedCaptions,
-        reloadCaptionsForCurrentVideo
+        reloadCaptionsForCurrentVideo,
+        parseSrt, segmentRawEvents, renderCustomSubtitle,
+        setLanguages(source, target) { settings.sourceLang = source; settings.targetLang = target; },
+        setOverlay(overlay, source, target) {
+          hud.subtitleOverlay = overlay;
+          hud.subtitleSourceLine = source;
+          hud.subtitleTargetLine = target;
+          settings.enabled = true;
+          settings.playbacks[0].subtitles = "both";
+        },
+        skipCaptionGeneration() { generatedCueAttemptVideoId = currentVideoId; }
       };
     })();`);
   vm.runInNewContext(source, context);
@@ -116,6 +126,11 @@ function createHarness() {
     cacheWrites,
     video,
     window,
+    capture(payload) {
+      return windowMessageListener({ source: window, data: {
+        source: "yt-lang-loop-page", type: "TIMEDTEXT_CAPTURED", payload
+      } });
+    },
     setTranslate(fn) { translate = fn; },
     setPageResult(result) { pageResult = result; },
     setStored(value) { stored = value; }
@@ -131,6 +146,87 @@ const sampleCues = [
   { start: 2, end: 4, sourceText: "second", targetText: "" },
   { start: 4, end: 6, sourceText: "third", targetText: "  " }
 ];
+
+test("SRT assigns RTL source and target cues by script independent of order", () => {
+  const h = createHarness();
+  const srt = (first, second) => `1
+00:00:00,000 --> 00:00:02,000
+${first}
+
+2
+00:00:00,000 --> 00:00:02,000
+${second}`;
+  h.hooks.setLanguages("ar", "en");
+  for (const [first, second] of [["مرحبا", "Hello"], ["Hello", "مرحبا"]]) {
+    const [cue] = h.hooks.parseSrt(srt(first, second));
+    assert.equal(cue.sourceText, "مرحبا");
+    assert.equal(cue.targetText, "Hello");
+  }
+  const [unpaired] = h.hooks.parseSrt(srt("Hello", "Welcome"));
+  assert.equal(unpaired.sourceText, "");
+  assert.equal(unpaired.targetText, "Hello\nWelcome");
+  h.hooks.setLanguages("en", "ar");
+  assert.equal(h.hooks.parseSrt(srt("مرحبا", "Hello"))[0].targetText, "مرحبا");
+  assert.equal(h.hooks.parseSrt(srt("Hello", "Welcome"))[0].targetText, "Welcome");
+  for (const [source, target] of [["ar", "he"], ["en", "fr"]]) {
+    h.hooks.setLanguages(source, target);
+    const [cue] = h.hooks.parseSrt(srt("مرحبا", "Hello"));
+    assert.equal(cue.sourceText, "مرحبا");
+    assert.equal(cue.targetText, "Hello");
+  }
+});
+
+test("Arabic clause punctuation splits cues at both duration thresholds", () => {
+  const h = createHarness();
+  for (const punctuation of ["،", "؛"]) {
+    for (const lastDuration of [3000, 8000]) {
+      const events = [
+        { tStartMs: 0, dDurationMs: 3000, segs: [{ utf8: "واحد" }] },
+        { tStartMs: 3000, dDurationMs: 3000, segs: [{ utf8: `اثنان${punctuation}` }] },
+        { tStartMs: 6000, dDurationMs: lastDuration, segs: [{ utf8: "ثلاثة" }] }
+      ];
+      const segments = h.hooks.segmentRawEvents(events);
+      assert.equal(segments.length, 2);
+      assert.equal(segments[0].sourceText, `واحد اثنان${punctuation}`);
+      assert.equal(segments[1].sourceText, "ثلاثة");
+    }
+  }
+});
+
+test("subtitle overlay sets direction on both lines", () => {
+  const h = createHarness();
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "مرحبا", targetText: "Hello" }]);
+  h.hooks.setLanguages("ar", "en");
+  const overlay = {}, source = {}, target = {};
+  h.hooks.setOverlay(overlay, source, target);
+  h.hooks.renderCustomSubtitle();
+  assert.equal(source.dir, "rtl");
+  assert.equal(target.dir, "ltr");
+  assert.equal(source.textContent, "مرحبا");
+  assert.equal(target.textContent, "Hello");
+  h.hooks.setLanguages("en", "ar");
+  h.hooks.renderCustomSubtitle();
+  assert.equal(source.dir, "ltr");
+  assert.equal(target.dir, "rtl");
+});
+
+test("captured timedtext only populates the configured source language", async () => {
+  const h = createHarness();
+  h.hooks.seed("video1", []);
+  h.hooks.setLanguages("ar", "en");
+  h.hooks.skipCaptionGeneration();
+  const raw = JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "مرحبا" }] }] });
+  await h.capture({ videoId: "video1", lang: "en", raw });
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).cues.length, 0);
+  await h.capture({ videoId: "video1", lang: "ar-SA", raw });
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).cues[0].sourceText, "مرحبا");
+
+  h.hooks.seed("video1", []);
+  h.hooks.setLanguages("", "en");
+  h.hooks.skipCaptionGeneration();
+  await h.capture({ videoId: "video1", lang: "en", raw });
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).cues.length, 1);
+});
 
 test("publishes and returns transcript snapshots, including empty navigation state", async () => {
   const h = createHarness();

@@ -33,11 +33,12 @@ const DEFAULT_TTS_SETTINGS = {
   azureKey: "",
   azureRegion: "eastus",
   azureVoice: "ar-SA-HamedNeural",
+  voicesByLang: { ar: "ar-SA-HamedNeural", en: "en-US-AndrewNeural" },
   overflowBehavior: "speedup"
 };
 
 let state = structuredClone(DEFAULT_SETTINGS);
-let ttsSettings = { ...DEFAULT_TTS_SETTINGS };
+let ttsSettings = structuredClone(DEFAULT_TTS_SETTINGS);
 // Keeps previously configured rows in memory if user temporarily lowers numPlaybacks
 let playbackCache = structuredClone(DEFAULT_SETTINGS.playbacks);
 let statusTimer = null;
@@ -119,13 +120,15 @@ function showSavedStatus() {
   showStatus("Saved");
 }
 
-async function saveSettings() {
+async function saveSettings(includeTts = false) {
   try {
     state.playbacks = playbackCache.slice(0, state.numPlaybacks);
-    await browser.storage.local.set({ settings: state });
+    if (includeTts) updateTtsSettingsFromForm();
+    await browser.storage.local.set(includeTts ? { settings: state, ttsSettings } : { settings: state });
     showSavedStatus();
   } catch (err) {
     console.error("Failed to save settings:", err);
+    if (includeTts) showStatus(`Settings save failed: ${err.message}`, true);
   }
 }
 
@@ -135,16 +138,27 @@ function selectedAzureVoice() {
     : els.azureVoice.value;
 }
 
-async function saveTtsSettings(showSaved = true) {
+function defaultVoiceForLang(language) {
+  if (language === "en" || language === "ar") return DEFAULT_TTS_SETTINGS.voicesByLang[language];
+  return ttsSettings.azureVoice || DEFAULT_TTS_SETTINGS.azureVoice;
+}
+
+function updateTtsSettingsFromForm() {
+  const azureVoice = selectedAzureVoice() || defaultVoiceForLang(state.targetLang);
   ttsSettings = {
     dubMode: els.dubMode.value,
     geminiApiKey: els.geminiApiKey.value,
     geminiModel: els.geminiModel.value.trim() || DEFAULT_TTS_SETTINGS.geminiModel,
     azureKey: els.azureKey.value,
     azureRegion: els.azureRegion.value.trim() || DEFAULT_TTS_SETTINGS.azureRegion,
-    azureVoice: selectedAzureVoice() || DEFAULT_TTS_SETTINGS.azureVoice,
+    azureVoice,
+    voicesByLang: { ...ttsSettings.voicesByLang, [state.targetLang]: azureVoice },
     overflowBehavior: els.overflowBehavior.value
   };
+}
+
+async function saveTtsSettings(showSaved = true) {
+  updateTtsSettingsFromForm();
   try {
     await browser.storage.local.set({ ttsSettings });
     if (showSaved) showSavedStatus();
@@ -186,7 +200,7 @@ async function testVoice() {
       type: "YTLL_TTS_TEST",
       azureKey: els.azureKey.value,
       azureRegion: els.azureRegion.value.trim() || DEFAULT_TTS_SETTINGS.azureRegion,
-      azureVoice: selectedAzureVoice()
+      azureVoice: ttsSettings.azureVoice
     });
     if (!result || !result.ok) {
       throw new Error(result?.reason || "Could not synthesize the test voice.");
@@ -195,7 +209,7 @@ async function testVoice() {
     if (testAudio) testAudio.pause();
     testAudio = new Audio(`data:${result.mimeType};base64,${result.audioBase64}`);
     await testAudio.play();
-    showStatus("Playing Fusha voice");
+    showStatus("Playing test voice");
   } catch (err) {
     console.error("Azure voice test failed:", err);
     showStatus(`Voice test failed: ${err.message}`, true);
@@ -324,7 +338,8 @@ function renderTranscript(payload) {
   transcriptVideoId = payload.videoId;
   transcriptCues = cues;
   transcriptActiveCueIdx = payload.activeCueIdx;
-  const rtl = /^(ar|he|fa|ur)(-|$)/i.test(payload.targetLang);
+  const rtl = /^(ar|he|fa|ur)(-|$)/i.test(payload.targetLang || "");
+  const sourceRtl = /^(ar|he|fa|ur)(-|$)/i.test(payload.sourceLang || "");
   const blockSize = payload.subtitlesPerLoop || 5;
 
   cues.forEach((cue, index) => {
@@ -335,6 +350,7 @@ function renderTranscript(payload) {
     if (meta.textContent !== metaText) meta.textContent = metaText;
     if (source.textContent !== sourceText) source.textContent = sourceText;
     if (target.textContent !== targetText) target.textContent = targetText;
+    source.dir = sourceRtl ? "rtl" : "auto";
     target.dir = rtl ? "rtl" : "auto";
     target.classList.toggle("pending", !cue.targetText?.trim());
     item.classList.toggle("block-start", index % blockSize === 0);
@@ -668,6 +684,11 @@ function syncFormFromState() {
   renderPlaybacks();
 }
 
+function switchVoiceForTargetLanguage() {
+  ttsSettings.azureVoice = ttsSettings.voicesByLang[state.targetLang] || defaultVoiceForLang(state.targetLang);
+  syncTtsFormFromSettings();
+}
+
 function bindEvents() {
   els.transcriptCard.addEventListener("toggle", () => {
     if (els.transcriptCard.open) {
@@ -706,8 +727,9 @@ function bindEvents() {
 
   els.targetLang.addEventListener("change", () => {
     state.targetLang = els.targetLang.value;
+    switchVoiceForTargetLanguage();
     renderPlaybacks();
-    saveSettings();
+    return saveSettings(true);
   });
 
   els.sourceLang.addEventListener("change", () => {
@@ -732,10 +754,15 @@ function bindEvents() {
   });
 
   els.resetBtn.addEventListener("click", () => {
+    const previousTarget = state.targetLang;
     state = structuredClone(DEFAULT_SETTINGS);
     playbackCache = structuredClone(DEFAULT_SETTINGS.playbacks);
     syncFormFromState();
-    saveSettings();
+    if (state.targetLang !== previousTarget) {
+      switchVoiceForTargetLanguage();
+      return saveSettings(true);
+    }
+    return saveSettings();
   });
 
   els.reloadCaptionsBtn.addEventListener("click", reloadCaptions);
@@ -764,22 +791,6 @@ async function init() {
 
   try {
     const stored = await browser.storage.local.get(["settings", "ttsSettings"]);
-    if (stored.ttsSettings) {
-      const prevTts = stored.ttsSettings;
-      ttsSettings = {
-        dubMode: ["auto", "off", "force"].includes(prevTts.dubMode) ? prevTts.dubMode : DEFAULT_TTS_SETTINGS.dubMode,
-        geminiApiKey: typeof prevTts.geminiApiKey === "string" ? prevTts.geminiApiKey : DEFAULT_TTS_SETTINGS.geminiApiKey,
-        geminiModel: typeof prevTts.geminiModel === "string" && prevTts.geminiModel.trim()
-          ? prevTts.geminiModel.trim()
-          : DEFAULT_TTS_SETTINGS.geminiModel,
-        azureKey: typeof prevTts.azureKey === "string" ? prevTts.azureKey : DEFAULT_TTS_SETTINGS.azureKey,
-        azureRegion: typeof prevTts.azureRegion === "string" ? prevTts.azureRegion : DEFAULT_TTS_SETTINGS.azureRegion,
-        azureVoice: typeof prevTts.azureVoice === "string" ? prevTts.azureVoice : DEFAULT_TTS_SETTINGS.azureVoice,
-        overflowBehavior: ["speedup", "pause"].includes(prevTts.overflowBehavior) ? prevTts.overflowBehavior : DEFAULT_TTS_SETTINGS.overflowBehavior
-      };
-    } else {
-      await browser.storage.local.set({ ttsSettings });
-    }
     if (stored.settings) {
       const prev = stored.settings;
       const oldFirst = typeof prev.firstSpeed === "number" ? prev.firstSpeed : 1.0;
@@ -802,6 +813,34 @@ async function init() {
         }));
       }
       state.playbacks = playbackCache.slice(0, state.numPlaybacks);
+    }
+    if (stored.ttsSettings) {
+      const prevTts = stored.ttsSettings;
+      const savedVoices = prevTts.voicesByLang && typeof prevTts.voicesByLang === "object" &&
+        !Array.isArray(prevTts.voicesByLang) ? prevTts.voicesByLang : null;
+      const voicesByLang = {
+        ...DEFAULT_TTS_SETTINGS.voicesByLang,
+        ...Object.fromEntries(Object.entries(savedVoices || {}).filter(([, voice]) => typeof voice === "string"))
+      };
+      if (!savedVoices && typeof prevTts.azureVoice === "string" && prevTts.azureVoice) {
+        voicesByLang[state.targetLang] = prevTts.azureVoice;
+      }
+      ttsSettings = {
+        dubMode: ["auto", "off", "force"].includes(prevTts.dubMode) ? prevTts.dubMode : DEFAULT_TTS_SETTINGS.dubMode,
+        geminiApiKey: typeof prevTts.geminiApiKey === "string" ? prevTts.geminiApiKey : DEFAULT_TTS_SETTINGS.geminiApiKey,
+        geminiModel: typeof prevTts.geminiModel === "string" && prevTts.geminiModel.trim()
+          ? prevTts.geminiModel.trim()
+          : DEFAULT_TTS_SETTINGS.geminiModel,
+        azureKey: typeof prevTts.azureKey === "string" ? prevTts.azureKey : DEFAULT_TTS_SETTINGS.azureKey,
+        azureRegion: typeof prevTts.azureRegion === "string" ? prevTts.azureRegion : DEFAULT_TTS_SETTINGS.azureRegion,
+        azureVoice: (typeof prevTts.azureVoice === "string" && prevTts.azureVoice) ||
+          voicesByLang[state.targetLang] || DEFAULT_TTS_SETTINGS.azureVoice,
+        voicesByLang,
+        overflowBehavior: ["speedup", "pause"].includes(prevTts.overflowBehavior) ? prevTts.overflowBehavior : DEFAULT_TTS_SETTINGS.overflowBehavior
+      };
+    } else {
+      ttsSettings.azureVoice = defaultVoiceForLang(state.targetLang);
+      await browser.storage.local.set({ ttsSettings });
     }
   } catch (err) {
     console.error("Failed to load settings:", err);

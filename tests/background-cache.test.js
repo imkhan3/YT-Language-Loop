@@ -43,7 +43,7 @@ function createHarness(fetch) {
     }
   };
   const source = fs.readFileSync(path.join(__dirname, "..", "background.js"), "utf8") +
-    "\nglobalThis.testHooks = { createTranslationCacheKey, createCacheKey };";
+    "\nglobalThis.testHooks = { createTranslationCacheKey, createCacheKey, getVoiceLocale, getTestPhraseForVoice, textToInnerSsml, textToSsml, itemsToBatchSsml, requestGeminiTranslation, requestGeminiBatchTranslation };";
   vm.runInNewContext(source, context);
   return { message: message => listener(message), hooks: context.testHooks, translations, audio, calls };
 }
@@ -51,6 +51,71 @@ function createHarness(fetch) {
 function geminiResponse(text) {
   return { ok: true, async json() { return { candidates: [{ content: { parts: [{ text }] } }] }; } };
 }
+
+test("single and batch SSML use the voice locale, with an Arabic fallback", () => {
+  const { hooks } = createHarness(() => { throw new Error("Unexpected network request"); });
+  for (const [voice, locale] of [
+    ["en-US-AndrewNeural", "en-US"],
+    ["ar-SA-HamedNeural", "ar-SA"],
+    ["en-GB-SoniaNeural", "en-GB"],
+    ["invalid-voice", "ar-SA"]
+  ]) {
+    assert.equal(hooks.getVoiceLocale(voice), locale);
+    assert.match(hooks.textToSsml("Hello", voice), new RegExp(`<speak [^>]*xml:lang="${locale}"`));
+    assert.match(hooks.itemsToBatchSsml(["Hello", "world"], voice), new RegExp(`<speak [^>]*xml:lang="${locale}"`));
+  }
+});
+
+test("only non-English multilingual voices wrap Latin runs", () => {
+  const { hooks } = createHarness(() => { throw new Error("Unexpected network request"); });
+  assert.equal(hooks.textToInnerSsml("Hello world", "en-US-AndrewMultilingualNeural"), "Hello world");
+  assert.equal(hooks.textToInnerSsml("مرحبا Hello world", "ar-SA-HamedMultilingualNeural"),
+    'مرحبا <lang xml:lang="en-US">Hello world</lang>');
+});
+
+test("TTS test sends a phrase appropriate to the voice", async () => {
+  const bodies = [];
+  const h = createHarness((_url, options) => {
+    bodies.push(options.body);
+    return Promise.resolve({ ok: true, async arrayBuffer() { return Uint8Array.from([1]).buffer; } });
+  });
+  for (const [voice, phrase] of [
+    ["en-US-AndrewNeural", "Hello, this is a test of the English dubbing voice."],
+    ["ar-SA-HamedNeural", "مرحباً بكم، هذا اختبار للصوت العربي الفصيح."],
+    ["fr-FR-DeniseNeural", "Hello, this is a test of the dubbing voice."]
+  ]) {
+    const result = await h.message({
+      type: "YTLL_TTS_TEST", azureKey: "key", azureRegion: "eastus", azureVoice: voice
+    });
+    assert.equal(result.ok, true);
+    assert.ok(bodies.at(-1).includes(phrase));
+  }
+  assert.equal(h.hooks.getTestPhraseForVoice(" EN-us-voice "), "Hello, this is a test of the English dubbing voice.");
+  assert.equal(h.hooks.getTestPhraseForVoice(null), "Hello, this is a test of the dubbing voice.");
+});
+
+test("single and batch Gemini prompts use the target language's style", async () => {
+  const prompts = [];
+  const h = createHarness((_url, options) => {
+    const body = JSON.parse(options.body);
+    prompts.push(body.contents[0].parts[0].text);
+    return Promise.resolve(geminiResponse(body.generationConfig.responseMimeType
+      ? '[{"id":0,"translation":"translated"}]' : "translated"));
+  });
+  for (const [target, instruction] of [
+    [" en ", "Use natural, idiomatic en suitable for spoken subtitles."],
+    [" AR ", "Use natural Modern Standard Arabic where appropriate."],
+    ["ar-SA", "Use natural Modern Standard Arabic where appropriate."],
+    ["fr", "Use natural, idiomatic fr suitable for spoken subtitles."]
+  ]) {
+    await h.hooks.requestGeminiTranslation("text", "source", target, "key", "model");
+    await h.hooks.requestGeminiBatchTranslation([{ text: "text" }], "source", target, "key", "model");
+    for (const prompt of prompts.splice(0)) {
+      assert.ok(prompt.includes(instruction));
+      if (target.trim() === "en") assert.ok(!prompt.includes("Modern Standard Arabic"));
+    }
+  }
+});
 
 test("batch translations use one cache read and write, header auth, and parallel missing fallbacks", async () => {
   const requests = [];
