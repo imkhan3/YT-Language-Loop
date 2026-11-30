@@ -5,6 +5,8 @@
   z-index: 2000;
   display: flex;
   align-items: center;
+  box-sizing: border-box;
+  max-width: calc(100% - 24px);
   gap: 10px;
   padding: 6px 10px;
   border-radius: 8px;
@@ -85,6 +87,8 @@
 .ytll-info {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
   gap: 2px;
   line-height: 1.25;
 }
@@ -110,7 +114,10 @@
 
 .ytll-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  min-width: 0;
+  max-width: 440px;
   gap: 4px;
 }
 
@@ -180,6 +187,7 @@
     top: 50%;
     right: 0;
     width: min(340px, calc(100vw - 12px));
+    max-width: calc(100% - 12px);
     max-height: 75vh;
     overflow-y: auto;
     z-index: 2147483647;
@@ -282,10 +290,16 @@
 
   #yt-lang-loop-hud .ytll-actions button {
     min-width: 0;
-    min-height: 36px;
+    min-height: 34px;
     padding: 6px 4px;
+    font-size: 11px;
     white-space: normal;
     touch-action: manipulation;
+  }
+
+  #yt-lang-loop-hud .ytll-prev-cue,
+  #yt-lang-loop-hud .ytll-actions .ytll-toggle {
+    grid-column: 1;
   }
 }
 

@@ -263,6 +263,7 @@ function createHarness(options = {}) {
         parseSrt, segmentRawEvents, renderCustomSubtitle,
         ensureHudMounted,
         settingsSnapshot() { return structuredClone(settings); },
+        navigationState() { return { block: currentBlockIdx, pass: currentPassIdx }; },
         setLanguages(source, target) { settings.sourceLang = source; settings.targetLang = target; },
         setOverlay(overlay, source, target) {
           hud.subtitleOverlay = overlay;
@@ -973,6 +974,115 @@ test("seeks through block transitions and rejects invalid requests", async () =>
 
   h.hooks.seed("video1", []);
   assert.equal((await h.message({ type: "YTLL_SEEK_TO_TIME", time: 1 })).ok, false);
+});
+
+test("HUD pass controls navigate passes and block boundaries", async () => {
+  for (const mobile of [false, true]) {
+    const h = createHarness({ player: true, mobile });
+    h.hooks.seed("video1", [
+      { start: 1, end: 2, sourceText: "one", targetText: "one" },
+      { start: 3, end: 4, sourceText: "two", targetText: "two" },
+      { start: 6, end: 7, sourceText: "three", targetText: "three" }
+    ], 2);
+    h.hooks.ensureHudMounted();
+    const root = (mobile ? h.documentElement : h.player).children
+      .find(child => child.id === "yt-lang-loop-hud");
+    const actions = root.children.find(child => child.className === "ytll-actions");
+    const prev = actions.children.find(child => child.textContent === "◀ Pass");
+    const next = actions.children.find(child => child.textContent === "Pass ▶");
+    assert.equal(prev.title, "Previous pass");
+    assert.equal(prev["aria-label"], prev.title);
+    assert.equal(next.title, "Next pass");
+    assert.equal(next["aria-label"], next.title);
+    let bubbled = 0;
+    root.addEventListener("click", () => { bubbled++; });
+    const click = async button => {
+      button.dispatchBubbling("click");
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    const check = (block, pass, time) => {
+      assert.deepEqual(plain(h.hooks.navigationState()), { block, pass });
+      assert.equal(h.video.currentTime, time);
+    };
+
+    await click(next); check(0, 1, 0.75);
+    await click(next); check(0, 2, 0.75);
+    await click(next); check(1, 0, 5.75);
+    await click(prev); check(0, 2, 0.75);
+    await click(prev); check(0, 1, 0.75);
+    await click(prev); check(0, 0, 0.75);
+    h.video.currentTime = 1.5;
+    await click(prev); check(0, 0, 0.75);
+    await click(next);
+    await click(next);
+    await click(next);
+    await click(next);
+    await click(next);
+    check(1, 2, 5.75);
+    h.video.currentTime = 6.5;
+    await click(next); check(1, 2, 6.5);
+    assert.equal(bubbled, 0);
+
+    h.hooks.seed("video1", []);
+    await click(prev);
+    await click(next);
+    assert.equal(h.video.currentTime, 6.5);
+  }
+});
+
+test("HUD subtitle controls preserve passes within blocks and handle gaps and boundaries", async () => {
+  for (const mobile of [false, true]) {
+    const h = createHarness({ player: true, mobile });
+    h.hooks.seed("video1", [
+      { start: 1, end: 2, sourceText: "one", targetText: "one" },
+      { start: 3, end: 4, sourceText: "two", targetText: "two" },
+      { start: 6, end: 7, sourceText: "three", targetText: "three" },
+      { start: 8, end: 9, sourceText: "four", targetText: "four" }
+    ], 2);
+    h.hooks.ensureHudMounted();
+    const root = (mobile ? h.documentElement : h.player).children
+      .find(child => child.id === "yt-lang-loop-hud");
+    const actions = root.children.find(child => child.className === "ytll-actions");
+    const prev = actions.children.find(child => child.textContent === "◀ Sub");
+    const next = actions.children.find(child => child.textContent === "Sub ▶");
+    assert.equal(prev.title, "Previous subtitle");
+    assert.equal(prev["aria-label"], prev.title);
+    assert.equal(next.title, "Next subtitle");
+    assert.equal(next["aria-label"], next.title);
+    let bubbled = 0;
+    root.addEventListener("click", () => { bubbled++; });
+    const click = async button => {
+      button.dispatchBubbling("click");
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    const check = (block, pass, time) => {
+      assert.deepEqual(plain(h.hooks.navigationState()), { block, pass });
+      assert.equal(h.video.currentTime, time);
+    };
+
+    await click(actions.children.find(child => child.textContent === "Pass ▶"));
+    await click(next); check(0, 1, 1);
+    await click(next); check(0, 1, 3);
+    await click(prev); check(0, 1, 1);
+    await click(prev); check(0, 1, 1);
+    await click(next);
+    await click(next); check(1, 0, 6);
+    await click(prev); check(0, 0, 3);
+    h.video.currentTime = 4.5;
+    await click(next); check(1, 0, 6);
+    h.video.currentTime = 5.9;
+    await click(prev); check(0, 0, 3);
+    h.video.currentTime = 10;
+    await click(next); check(1, 0, 8);
+    h.video.currentTime = 0;
+    await click(prev); check(0, 0, 1);
+    assert.equal(bubbled, 0);
+
+    h.hooks.seed("video1", []);
+    await click(prev);
+    await click(next);
+    assert.equal(h.video.currentTime, 1);
+  }
 });
 
 test("publishes loaded SRT cues and generated translations", async () => {
