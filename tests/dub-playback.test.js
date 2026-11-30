@@ -160,6 +160,30 @@ const cues = [
 ];
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+test("a tick while cue playback is starting does not replay or pause the video", async () => {
+  const h = createHarness(cues);
+  h.hooks.addUrl(0, "blob:0");
+  const audio = h.audios[0];
+  let resolvePlay;
+  audio.play = () => {
+    audio.playCount++;
+    return new Promise(resolve => { resolvePlay = resolve; });
+  };
+  h.hooks.syncDubPlayback(h.video);
+  await flush();
+  assert.equal(audio.playCount, 1);
+  assert.equal(audio.paused, true);
+
+  h.hooks.syncDubPlayback(h.video);
+  assert.equal(audio.playCount, 1);
+  assert.equal(h.video.paused, false);
+  audio.paused = false;
+  resolvePlay();
+  await flush();
+  assert.equal(audio.playCount, 1);
+  assert.equal(h.video.paused, false);
+});
+
 test("autoplay rejection waits for unlock and retries the same cue without blacklisting", async () => {
   const h = createHarness(cues);
   h.hooks.addUrl(0, "blob:0");

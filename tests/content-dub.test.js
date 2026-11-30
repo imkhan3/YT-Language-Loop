@@ -19,11 +19,16 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
   let decoderRate;
   const audios = [];
   const intervals = new Map();
-  const timers = new Set();
+  const timers = new Map();
   let nextInterval = 0;
   let nextTimer = 0;
   let time = 0;
+  let clockOffset = 0;
+  let autoSeeked = true;
   const videoListeners = new Map();
+  function emitVideo(type) {
+    for (const listener of Array.from(videoListeners.get(type) || [])) listener();
+  }
   let video = {
     dataset: {}, paused: true, muted: false, playbackRate: 1, volume: 1,
     pauseCount: 0, playCount: 0, seekWasPaused: null,
@@ -31,11 +36,13 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
     set currentTime(value) {
       time = value;
       this.seekWasPaused = this.paused;
-      const listener = videoListeners.get("seeked");
-      if (listener) queueMicrotask(listener);
+      if (autoSeeked) queueMicrotask(() => emitVideo("seeked"));
     },
-    addEventListener(type, listener) { videoListeners.set(type, listener); },
-    removeEventListener(type) { videoListeners.delete(type); },
+    addEventListener(type, listener) {
+      if (!videoListeners.has(type)) videoListeners.set(type, new Set());
+      videoListeners.get(type).add(listener);
+    },
+    removeEventListener(type, listener) { videoListeners.get(type)?.delete(listener); },
     pause() { this.pauseCount++; this.paused = true; },
     play() { this.playCount++; this.paused = false; return Promise.resolve(); }
   };
@@ -112,6 +119,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
   }
   const context = {
     window, browser, URL: MockURL, console, structuredClone,
+    Date: class extends Date { static now() { return Date.now() + clockOffset; } },
     document: {
       readyState: "loading",
       head: { appendChild() {} },
@@ -126,7 +134,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
     Blob,
     setTimeout(callback, delay) {
       const id = ++nextTimer;
-      timers.add(id);
+      timers.set(id, { callback, delay });
       if (delay === 80) queueMicrotask(() => { if (timers.delete(id)) callback(); });
       return id;
     },
@@ -181,13 +189,15 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
         },
         shouldPrefetchAiDub, shouldUseAiDub, ensureDubPrefetchForCurrentBlock,
         syncDubActivation, setDubMuteActive, attachVideoListeners, stopDubPlayback,
-        applyPassSettings, runTransition, generateBilingualCuesForDubbing,
+        applyPassSettings, runTransition, seekAndWait, generateBilingualCuesForDubbing,
         buildBlocks, unlockDubAudio, findBatchSilences, splitBatchAudio,
         findDubCueIndexForTime, initForCurrentVideo,
         queue() { return translationQueue; },
         desired() { return Array.from(dubDesiredCueKeys); },
         currentResult() { return currentPassResult; },
         currentPass() { return currentPassIdx; },
+        playbackRequest() { return dubPlaybackRequest; },
+        activeAudio() { return dubAudio; },
         savedMute() { return videoMutedBeforeDub; },
         activeCue() { return activeDubCueIdx; },
         boostActive() { return deadAirBoostActive; }
@@ -199,7 +209,18 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
     intervalCount() { return intervals.size; },
     tick() { for (const callback of [...intervals.values()]) callback(); },
     advanceTo(value) { time = value; },
-    volumeChange() { videoListeners.get("volumechange")?.(); },
+    advanceClock(ms) { clockOffset += ms; },
+    setAutoSeeked(value) { autoSeeked = value; },
+    emitVideo,
+    fireTimers(delay) {
+      for (const [id, timer] of timers) {
+        if (timer.delay === delay) {
+          timers.delete(id);
+          timer.callback();
+        }
+      }
+    },
+    volumeChange() { emitVideo("volumechange"); },
     replaceVideo(replacement) { video = replacement; },
     message(message) { return messageListener(message); },
     setPageHandler(handler) { pageHandler = handler; },
@@ -875,6 +896,114 @@ test("reuses the source track and custom overlay for both AI dub passes", async 
   assert.equal(h.video.playCount, 2);
   assert.equal(h.audios[0].playCount, 1);
   assert.equal(h.sent.filter(message => message.action === "APPLY_PASS").length, 1);
+});
+
+test("seekAndWait ignores seeked events far from the target and still times out", async () => {
+  const h = createHarness();
+  h.setAutoSeeked(false);
+  let finished = false;
+  const seek = h.hooks.seekAndWait(10).then(() => { finished = true; });
+  h.advanceTo(2);
+  h.emitVideo("seeked");
+  await Promise.resolve();
+  assert.equal(finished, false);
+  h.advanceTo(9);
+  h.emitVideo("seeked");
+  await seek;
+  assert.equal(finished, true);
+
+  finished = false;
+  const timedSeek = h.hooks.seekAndWait(10).then(() => { finished = true; });
+  h.advanceTo(2);
+  h.emitVideo("seeked");
+  await Promise.resolve();
+  assert.equal(finished, false);
+  h.fireTimers(1500);
+  await timedSeek;
+  assert.equal(finished, true);
+});
+
+test("delayed seek events and ticker jumps near a transition preserve the dub", async () => {
+  for (const target of [1.97, null]) {
+    const h = createHarness();
+    const cues = [{ start: 2, end: 10, sourceText: "source", targetText: "target" }];
+    h.hooks.setup({ playbacks: passes, numPlaybacks: 3 },
+      { dubMode: "force", azureKey: "key" }, cues);
+    h.hooks.addUrl(0, "blob:first");
+    h.advanceTo(1.97);
+    h.hooks.attachVideoListeners();
+    h.hooks.setTickerState("video1", true, true, false, false);
+    await h.hooks.applyPassSettings(0);
+    h.video.paused = false;
+    await h.hooks.runTransition(0, 1, target);
+    h.tick();
+    await new Promise(resolve => setImmediate(resolve));
+    const audio = h.hooks.activeAudio();
+    assert.equal(audio.playCount, 1);
+    audio.currentTime = 0.5;
+    const request = h.hooks.playbackRequest();
+
+    h.advanceClock(500);
+    h.advanceTo(2.87);
+    h.tick();
+    assert.equal(h.hooks.currentPass(), 1);
+    assert.equal(h.hooks.playbackRequest(), request);
+    h.emitVideo("seeking");
+    assert.equal(h.hooks.currentPass(), 1);
+    assert.equal(h.hooks.playbackRequest(), request);
+    h.emitVideo("seeked");
+    assert.equal(h.hooks.currentPass(), 1);
+    assert.equal(h.hooks.playbackRequest(), request);
+    assert.equal(h.hooks.activeCue(), 0);
+    assert.equal(audio.currentTime, 0.5);
+    assert.equal(audio.playCount, 1);
+    assert.equal(audio.paused, false);
+  }
+});
+
+test("manual scrubs at least one second away or after grace reset the pass and dub", async () => {
+  for (const [elapsed, position] of [[500, 3], [1200, 2.5]]) {
+    const h = createHarness();
+    const cues = [{ start: 2, end: 10, sourceText: "source", targetText: "target" }];
+    h.hooks.setup({ playbacks: passes, numPlaybacks: 3 },
+      { dubMode: "force", azureKey: "key" }, cues);
+    h.hooks.addUrl(0, "blob:first");
+    h.hooks.attachVideoListeners();
+    h.hooks.setTickerState("video1", true, true, false, false);
+    await h.hooks.applyPassSettings(0);
+    h.video.paused = false;
+    await h.hooks.runTransition(0, 1, 2);
+    await new Promise(resolve => setImmediate(resolve));
+    const audio = h.hooks.activeAudio();
+    audio.currentTime = 0.5;
+    const request = h.hooks.playbackRequest();
+
+    h.advanceClock(elapsed);
+    h.advanceTo(position);
+    h.emitVideo("seeking");
+    assert.equal(h.hooks.currentPass(), 0);
+    assert.equal(h.hooks.playbackRequest(), request + 1);
+    assert.equal(audio.currentTime, 0);
+    assert.equal(audio.paused, true);
+    h.emitVideo("seeked");
+    assert.equal(h.hooks.currentPass(), 0);
+  }
+});
+
+test("ticker detects a manual jump beyond the transition grace distance", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes, numPlaybacks: 3 }, { dubMode: "off" }, [
+    { start: 2, end: 10, sourceText: "source", targetText: "target" }
+  ]);
+  h.hooks.attachVideoListeners();
+  h.hooks.setTickerState("video1", true, true, false, false);
+  await h.hooks.runTransition(0, 1, 1.97);
+  h.advanceClock(500);
+  h.advanceTo(3.1);
+  const request = h.hooks.playbackRequest();
+  h.tick();
+  assert.equal(h.hooks.currentPass(), 0);
+  assert.equal(h.hooks.playbackRequest(), request + 1);
 });
 
 test("auto dubbing reuses source audio when no native target track exists", async () => {

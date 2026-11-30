@@ -2030,7 +2030,7 @@
     if (dubFailedCueKeys.has(key)) return;
     if (finishedDubCueKey === key) return;
     if (dubAudioPlayBlocked && !dubAudioUnlocked) return;
-    if (!dubAudioUrls.has(key) || startingDubCueKey === key) {
+    if (!dubAudioUrls.has(key) || (startingDubCueKey === key && loadedDubCueKey !== key)) {
       if (!video.paused) {
         waitingForDubBuffer = true;
         showDubFeedback("Buffering cue…", false, 0);
@@ -2043,6 +2043,7 @@
       if (
         !dubAudioPlayBlocked &&
         finishedDubCueKey !== key &&
+        startingDubCueKey !== key &&
         dubAudio.paused &&
         !video.paused
       ) {
@@ -2225,7 +2226,7 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  function seekAndWait(targetSeconds, blockEnd) {
+  function seekAndWait(targetSeconds) {
     return new Promise((resolve) => {
       const video = getVideoElement();
       if (!video) {
@@ -2246,7 +2247,7 @@
       };
 
       const onSeeked = () => {
-        if (Math.abs(video.currentTime - target) < 1.5 || video.currentTime < blockEnd - 0.1) {
+        if (Math.abs(video.currentTime - target) < 1.5) {
           finish();
         }
       };
@@ -2288,10 +2289,9 @@
       if (blk && getPassConfig(currentPassIdx).audioMode === "target" && shouldPrefetchAiDub()) {
         preloadNextDubCue(blk.subStartNum - 2);
       }
-      const blockEnd = blk ? blk.end : seekTarget + 1;
       const target = seekTarget === null ? null : Math.max(0, seekTarget);
       if (target !== null) {
-        await seekAndWait(target, blockEnd);
+        await seekAndWait(target);
       }
 
       const res = await applyPassSettings(currentPassIdx, userMuted);
@@ -2299,7 +2299,7 @@
       if (target !== null && res?.audioRes?.ok && !res.audioRes.unchanged) {
         await wait(350);
         if (video && Math.abs(video.currentTime - target) > 0.25) {
-          await seekAndWait(target, blockEnd);
+          await seekAndWait(target);
         }
       }
     } finally {
@@ -2309,8 +2309,8 @@
       if (video) video.muted = shouldUseAiDub() ? true : userMuted;
       transitionMutingVideo = false;
       programmaticSeekTarget = null;
-      ignoreManualSeekUntil = Date.now() + 300;
-      lastProgrammaticSeekTo = seekTarget === null ? null : Math.max(0, seekTarget);
+      ignoreManualSeekUntil = Date.now() + 1200;
+      lastProgrammaticSeekTo = seekTarget === null ? (video ? video.currentTime : null) : Math.max(0, seekTarget);
       lastTickTime = video ? video.currentTime : null;
       manualSeeking = false;
       transitionInProgress = false;
@@ -2348,6 +2348,12 @@
     programmaticSeekTarget = target;
     video.currentTime = target;
     return true;
+  }
+
+  function isWithinProgrammaticSeekGrace(timeSec) {
+    return Date.now() < ignoreManualSeekUntil &&
+      lastProgrammaticSeekTo !== null &&
+      Math.abs(timeSec - lastProgrammaticSeekTo) < 1.0;
   }
 
   function findBlockIndexForTime(timeSec) {
@@ -3118,6 +3124,7 @@
         lastTickTime !== null &&
         !transitionInProgress &&
         programmaticSeekTarget === null &&
+        !isWithinProgrammaticSeekGrace(nowTime) &&
         (elapsed < -0.75 || elapsed > Math.max(0.75, (video.playbackRate || 1) * 0.5))
       ) {
         stopDubPlayback();
@@ -3253,7 +3260,8 @@
       if (dubMuteActive) dubAudio.volume = video.volume;
     });
     video.addEventListener("seeking", () => {
-      if (transitionInProgress || programmaticSeekTarget !== null) return;
+      if (transitionInProgress || programmaticSeekTarget !== null ||
+          isWithinProgrammaticSeekGrace(video.currentTime)) return;
       manualSeeking = true;
       stopDubPlayback();
       if (blocks.length === 0) return;
@@ -3264,10 +3272,7 @@
     video.addEventListener("seeked", () => {
       if (transitionInProgress || programmaticSeekTarget !== null) return;
 
-      const isRecentProgrammaticSeek =
-        Date.now() < ignoreManualSeekUntil &&
-        lastProgrammaticSeekTo !== null &&
-        Math.abs(video.currentTime - lastProgrammaticSeekTo) < 0.75;
+      const isRecentProgrammaticSeek = isWithinProgrammaticSeekGrace(video.currentTime);
       if (isRecentProgrammaticSeek) {
         manualSeeking = false;
         lastTickTime = video.currentTime;
