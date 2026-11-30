@@ -284,7 +284,7 @@
   #yt-lang-loop-hud .ytll-actions {
     grid-area: actions;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 5px;
   }
 
@@ -295,11 +295,6 @@
     font-size: 11px;
     white-space: normal;
     touch-action: manipulation;
-  }
-
-  #yt-lang-loop-hud .ytll-prev-cue,
-  #yt-lang-loop-hud .ytll-actions .ytll-toggle {
-    grid-column: 1;
   }
 }
 

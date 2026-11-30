@@ -130,12 +130,9 @@
     metaText: null,
     toggleBtn: null,
     prevBtn: null,
-    repeatBtn: null,
     nextBtn: null,
     prevPassBtn: null,
     nextPassBtn: null,
-    prevCueBtn: null,
-    nextCueBtn: null,
     loadSrtBtn: null,
     clearSrtBtn: null,
     mobileTabBtn: null,
@@ -2409,27 +2406,6 @@
     }
   }
 
-  function stepCue(delta) {
-    if (cues.length === 0) return;
-    const now = getVideoElement()?.currentTime ?? 0;
-    const idx = findCueIndexForTime(now);
-    let targetIdx;
-    if (idx >= 0) {
-      targetIdx = clampNumber(idx + delta, 0, cues.length - 1, 0);
-    } else if (delta > 0) {
-      targetIdx = cues.findIndex(cue => cue.start > now);
-      if (targetIdx < 0) targetIdx = cues.length - 1;
-    } else {
-      targetIdx = cues.length - 1;
-      while (targetIdx > 0 && cues[targetIdx].start >= now - 0.1) targetIdx--;
-    }
-    const targetCue = cues[targetIdx];
-    const targetBlockIdx = findBlockIndexForTime(targetCue.start);
-    const nextPassIdx = targetBlockIdx === currentBlockIdx ? currentPassIdx : 0;
-    runTransition(targetBlockIdx, nextPassIdx, targetCue.start);
-    scheduleTranslationBatches();
-  }
-
   function buildTranscriptPayload() {
     return {
       ok: true,
@@ -2832,18 +2808,15 @@
 
     const prevBtn = document.createElement("button");
     prevBtn.type = "button";
-    prevBtn.textContent = "Prev";
-    prevBtn.title = "Previous subtitle block";
-
-    const repeatBtn = document.createElement("button");
-    repeatBtn.type = "button";
-    repeatBtn.textContent = "Repeat";
-    repeatBtn.title = "Restart current block from Pass 1";
+    prevBtn.textContent = "◀ Seg";
+    prevBtn.title = "Previous subtitle segment";
+    prevBtn.setAttribute("aria-label", prevBtn.title);
 
     const nextBtn = document.createElement("button");
     nextBtn.type = "button";
-    nextBtn.textContent = "Next";
-    nextBtn.title = "Next subtitle block";
+    nextBtn.textContent = "Seg ▶";
+    nextBtn.title = "Next subtitle segment";
+    nextBtn.setAttribute("aria-label", nextBtn.title);
 
     const prevPassBtn = document.createElement("button");
     prevPassBtn.type = "button";
@@ -2856,19 +2829,6 @@
     nextPassBtn.textContent = "Pass ▶";
     nextPassBtn.title = "Next pass";
     nextPassBtn.setAttribute("aria-label", nextPassBtn.title);
-
-    const prevCueBtn = document.createElement("button");
-    prevCueBtn.type = "button";
-    prevCueBtn.className = "ytll-prev-cue";
-    prevCueBtn.textContent = "◀ Sub";
-    prevCueBtn.title = "Previous subtitle";
-    prevCueBtn.setAttribute("aria-label", prevCueBtn.title);
-
-    const nextCueBtn = document.createElement("button");
-    nextCueBtn.type = "button";
-    nextCueBtn.textContent = "Sub ▶";
-    nextCueBtn.title = "Next subtitle";
-    nextCueBtn.setAttribute("aria-label", nextCueBtn.title);
 
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
@@ -2963,13 +2923,6 @@
       scheduleTranslationBatches();
     });
 
-    repeatBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      unlockDubAudio();
-      if (blocks.length === 0) return;
-      runTransition(currentBlockIdx, 0, blocks[currentBlockIdx].start);
-    });
-
     nextBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       unlockDubAudio();
@@ -2990,18 +2943,6 @@
       stepPass(1);
     });
 
-    prevCueBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      unlockDubAudio();
-      stepCue(-1);
-    });
-
-    nextCueBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      unlockDubAudio();
-      stepCue(1);
-    });
-
     toggleBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       unlockDubAudio();
@@ -3020,12 +2961,9 @@
     });
 
     actions.appendChild(prevBtn);
-    actions.appendChild(repeatBtn);
     actions.appendChild(nextBtn);
     actions.appendChild(prevPassBtn);
     actions.appendChild(nextPassBtn);
-    actions.appendChild(prevCueBtn);
-    actions.appendChild(nextCueBtn);
     actions.appendChild(toggleBtn);
     actions.appendChild(loadSrtBtn);
     actions.appendChild(clearSrtBtn);
@@ -3084,12 +3022,9 @@
       metaText,
       toggleBtn,
       prevBtn,
-      repeatBtn,
       nextBtn,
       prevPassBtn,
       nextPassBtn,
-      prevCueBtn,
-      nextCueBtn,
       loadSrtBtn,
       clearSrtBtn,
       mobileTabBtn,
