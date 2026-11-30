@@ -186,6 +186,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
           const cue = cues[index];
           dubAudioUrls.set(makeDubCueKey(cue, index, cueTargetText(cue)), url);
         },
+        cueTargetText,
         cacheCue(index) {
           const cue = cues[index];
           const key = makeDubCueKey(cue, index, cueTargetText(cue));
@@ -1251,4 +1252,19 @@ test("dubVolume: 1.5 would attach a GainNode with gain.value = 1.5 when dubAudio
   assert.equal(h.audios[1].volume, 1);
   h.changeTts({ dubVolume: 0.8, voice: "en-US-AvaNeural" });
   assert.equal(h.audios[1].volume, 1);
+});
+
+test("cueTargetText skips unspeakable cues (only non-speech tags) silently", () => {
+  const h = createHarness();
+  const cues = [
+    { start: 0, end: 1, sourceText: "first", targetText: "spoken text" },
+    { start: 1, end: 2, sourceText: "second", targetText: "[Music]" },
+    { start: 2, end: 3, sourceText: "third", targetText: "[applause] (laughter)" }
+  ];
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" }, cues);
+  h.hooks.addUrl(0, "blob:first");
+
+  assert.equal(h.hooks.cueTargetText(cues[0]), "spoken text");
+  assert.equal(h.hooks.cueTargetText(cues[1]), "");
+  assert.equal(h.hooks.cueTargetText(cues[2]), "");
 });

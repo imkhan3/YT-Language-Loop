@@ -412,11 +412,20 @@ async function createCacheKey(voice, text) {
 }
 
 function cleanText(text) {
-  return text.replace(/\s*\(([^()]*)\)/g, (match, contents, offset, source) => {
+  let result = text;
+  
+  result = result.replace(/\[[^\]\r\n]{1,60}\]/g, "");
+  result = result.replace(/[\u266A\u266B\u{1F3B5}\u{1F3B6}]+/gu, "");
+  result = result.replace(/\(\s*(?:music|applause|laughter|laughing|laughs|chuckles|snorts?|sighs?|groans?|coughs?|sneezes?|gasps?|cheering|cheers|crying|sobbing|screaming|yelling|whispering|bleep|censored|inaudible|indistinct|crosstalk|sfx|sound\s+effects?|background\s+noise|silence|موسيقى|تصفيق|ضحك|تنهد|سعال|صمت)(?:\s|[^)\r\n]){0,40}\)/gi, "");
+  result = result.replace(/\*\s*(?:music|applause|laughter|laughing|laughs|chuckles|snorts?|sighs?|groans?|coughs?|cheering|crying|gasps?|sfx)\s*\*/gi, "");
+  
+  result = result.replace(/\s*\(([^()]*)\)/g, (match, contents, offset, source) => {
     const isLatinGloss = /^[A-Za-z0-9\s'".,!?:;&-]+$/.test(contents);
     const hasArabicBefore = /[\u0600-\u06FF]/.test(source.slice(0, offset));
     return isLatinGloss && hasArabicBefore ? "" : match;
   }).replace(/\s+/g, " ").trim();
+  
+  return result;
 }
 
 function escapeXml(text) {

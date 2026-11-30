@@ -266,7 +266,8 @@
         const out = [];
         for (const ev of events) {
           if (!ev.segs || typeof ev.tStartMs !== "number") continue;
-          const text = ev.segs.map((s) => s.utf8 || "").join("").replace(/\s+/g, " ").trim();
+          const rawText = ev.segs.map((s) => s.utf8 || "").join("").replace(/\s+/g, " ").trim();
+          const text = stripNonSpeechAnnotations(rawText);
           if (!text) continue;
           const start = ev.tStartMs / 1000;
           const dur = (ev.dDurationMs || 2000) / 1000;
@@ -286,7 +287,8 @@
         for (const node of textNodes) {
           const start = parseFloat(node.getAttribute("start") || "0");
           const dur = parseFloat(node.getAttribute("dur") || "2");
-          const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+          const rawText = (node.textContent || "").replace(/\s+/g, " ").trim();
+          const text = stripNonSpeechAnnotations(rawText);
           if (text) out.push({ start, end: start + dur, text });
         }
         return normalizeCues(out);
@@ -296,7 +298,8 @@
       for (const node of pNodes) {
         const t = parseFloat(node.getAttribute("t") || "0") / 1000;
         const d = parseFloat(node.getAttribute("d") || "2000") / 1000;
-        const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+        const rawText = (node.textContent || "").replace(/\s+/g, " ").trim();
+        const text = stripNonSpeechAnnotations(rawText);
         if (text) out.push({ start: t, end: t + d, text });
       }
       return normalizeCues(out);
@@ -316,12 +319,25 @@
     return list;
   }
 
+  function stripNonSpeechAnnotations(text) {
+    if (typeof text !== "string") return "";
+    let result = text;
+
+    result = result.replace(/\[[^\]\r\n]{1,60}\]/g, "");
+    result = result.replace(/[\u266A\u266B\u{1F3B5}\u{1F3B6}]+/gu, "");
+    result = result.replace(/^\s*[\u266A\u266B].*[\u266A\u266B]\s*$/gm, "");
+    result = result.replace(/\(\s*(?:music|applause|laughter|laughing|laughs|chuckles|snorts?|sighs?|groans?|coughs?|sneezes?|gasps?|cheering|cheers|crying|sobbing|screaming|yelling|whispering|bleep|censored|inaudible|indistinct|crosstalk|sfx|sound\s+effects?|background\s+noise|silence|موسيقى|تصفيق|ضحك|تنهد|سعال|صمت)(?:\s|[^)\r\n]){0,40}\)/gi, "");
+    result = result.replace(/\*\s*(?:music|applause|laughter|laughing|laughs|chuckles|snorts?|sighs?|groans?|coughs?|cheering|crying|gasps?|sfx)\s*\*/gi, "");
+    result = result.replace(/\s+/g, " ").trim();
+
+    if (!/[\p{L}\p{N}]/u.test(result)) return "";
+    return result;
+  }
+
   function cleanCaptionText(text) {
     if (typeof text !== "string") return "";
-    const cleaned = text.replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim();
+    const cleaned = stripNonSpeechAnnotations(text);
     if (!cleaned) return "";
-    if (/^(?:\[|\(|♪).*(?:\]|\)|♪)$/.test(cleaned)) return "";
-    if (/^(?:\[[^\]]+\]|[\u266A].*[\u266A])$/.test(cleaned)) return "";
     return cleaned;
   }
 
@@ -1225,7 +1241,8 @@
 
   function cueTargetText(cue) {
     if (typeof cue?.targetText === "string" && cue.targetText.trim()) {
-      return cue.targetText.trim();
+      const stripped = stripNonSpeechAnnotations(cue.targetText);
+      return stripped;
     }
     return "";
   }
@@ -1708,6 +1725,9 @@
         if (generation !== dubCacheGeneration || videoId !== currentVideoId) return;
         const entry = byKey.get(failed.clientKey);
         if (!entry) continue;
+        if (failed.reason === "No speakable letters or numbers remain after text cleaning.") {
+          continue;
+        }
         try {
           await synthesizeCueIndividually(entry);
         } catch (error) {

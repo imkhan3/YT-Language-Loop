@@ -260,7 +260,8 @@ function createHarness(options = {}) {
         showDubFeedback,
         reloadGeneratedCaptions,
         reloadCaptionsForCurrentVideo,
-        parseSrt, segmentRawEvents, renderCustomSubtitle,
+        parseSrt, parseSubtitles, segmentRawEvents, renderCustomSubtitle,
+        stripNonSpeechAnnotations,
         ensureHudMounted,
         settingsSnapshot() { return structuredClone(settings); },
         navigationState() { return { block: currentBlockIdx, pass: currentPassIdx }; },
@@ -1123,4 +1124,54 @@ test("publishes an update after video cache persistence", async () => {
   await h.hooks.saveCache();
   assert.equal(h.updates.length, updateCount + 1);
   assert.equal(h.updates.at(-1).translatedCount, 1);
+});
+
+test("parseSubtitles strips inline and standalone non-speech annotations", () => {
+  const h = createHarness();
+  h.hooks.setLanguages("en", "ar");
+
+  const json1 = JSON.stringify({
+    events: [
+      { tStartMs: 0, dDurationMs: 2000, segs: [{ utf8: "hello [music] world" }] },
+      { tStartMs: 2000, dDurationMs: 2000, segs: [{ utf8: "[applause]" }] },
+      { tStartMs: 4000, dDurationMs: 2000, segs: [{ utf8: "test (laughter) speech" }] },
+      { tStartMs: 6000, dDurationMs: 2000, segs: [{ utf8: "*sighs* okay" }] },
+      { tStartMs: 8000, dDurationMs: 2000, segs: [{ utf8: "♪ music only ♪" }] }
+    ]
+  });
+
+  const cues1 = h.hooks.parseSubtitles(json1);
+  assert.equal(cues1.length, 4);
+  assert.equal(cues1[0].text, "hello world");
+  assert.equal(cues1[1].text, "test speech");
+  assert.equal(cues1[2].text, "okay");
+  assert.equal(cues1[3].text, "music only");
+});
+
+test("segmentRawEvents strips non-speech annotations from events", () => {
+  const h = createHarness();
+  const events = [
+    { tStartMs: 0, dDurationMs: 2000, segs: [{ utf8: "first [music]" }] },
+    { tStartMs: 2000, dDurationMs: 2000, segs: [{ utf8: "second (snorts) part" }] },
+    { tStartMs: 4000, dDurationMs: 8000, segs: [{ utf8: "third" }] }
+  ];
+
+  const segments = h.hooks.segmentRawEvents(events);
+  assert.equal(segments.length, 1);
+  assert.equal(segments[0].sourceText, "first second part third");
+});
+
+test("stripNonSpeechAnnotations removes bracket tags, notes, and sound descriptions", () => {
+  const h = createHarness();
+
+  assert.equal(h.hooks.stripNonSpeechAnnotations("hello [music] world"), "hello world");
+  assert.equal(h.hooks.stripNonSpeechAnnotations("[applause]"), "");
+  assert.equal(h.hooks.stripNonSpeechAnnotations("test (laughter) text"), "test text");
+  assert.equal(h.hooks.stripNonSpeechAnnotations("*sighs* okay"), "okay");
+  assert.equal(h.hooks.stripNonSpeechAnnotations("♪ ♫ notes ♪"), "notes");
+  assert.equal(h.hooks.stripNonSpeechAnnotations("hello [موسيقى] world"), "hello world");
+  assert.equal(h.hooks.stripNonSpeechAnnotations("text (تصفيق) more"), "text more");
+  assert.equal(h.hooks.stripNonSpeechAnnotations("(The Act Man) spoke"), "(The Act Man) spoke");
+  assert.equal(h.hooks.stripNonSpeechAnnotations("text (cheering) more"), "text more");
+  assert.equal(h.hooks.stripNonSpeechAnnotations("test\n(laughter)\nmore"), "test more");
 });
