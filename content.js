@@ -1145,7 +1145,18 @@
     const block = blocks[currentBlockIdx];
     if (!block) return null;
     const nextCue = activeDubCueIdx + 1 < block.subEndNum ? cues[activeDubCueIdx + 1] : null;
-    return nextCue ? Math.min(nextCue.start, block.end) : block.end;
+    const video = getVideoElement();
+    const blockEnd = getEffectiveBlockEnd(block, video);
+    return nextCue ? Math.min(nextCue.start, blockEnd) : blockEnd;
+  }
+
+  function getEffectiveBlockEnd(block, video) {
+    let end = block.end;
+    if (block.index === blocks.length - 1 && video && Number.isFinite(video.duration) && video.duration > 0) {
+      const safeEnd = Math.max(block.start + 0.1, video.duration - 0.25);
+      end = Math.min(end, safeEnd);
+    }
+    return end;
   }
 
   function getDesiredVideoPlaybackRate(nowTime) {
@@ -1969,7 +1980,14 @@
       }
 
       const passSpeed = computePassSpeed(currentPassIdx);
-      const availableVideoSec = Math.max(0, cue.end - Math.max(cue.start, video.currentTime)) / passSpeed;
+      const isLastCueInLastBlock = activeDubCueIdx === cues.length - 1 && currentBlockIdx === blocks.length - 1;
+      let cueEnd = cue.end;
+      if (isLastCueInLastBlock) {
+        const blk = blocks[currentBlockIdx];
+        const blockEnd = getEffectiveBlockEnd(blk, video);
+        cueEnd = Math.min(cueEnd, blockEnd);
+      }
+      const availableVideoSec = Math.max(0, cueEnd - Math.max(cue.start, video.currentTime)) / passSpeed;
       const audio = dubAudio;
       let playbackRate = passSpeed;
       if (
@@ -2325,11 +2343,11 @@
     });
   }
 
-  async function runTransition(nextBlockIdx, nextPassIdx, seekTarget) {
+  async function runTransition(nextBlockIdx, nextPassIdx, seekTarget, forceResume = false) {
     if (transitionInProgress) return;
     const video = getVideoElement();
     const shouldResumeAfterTransition = Boolean(
-      video && (waitingForDubEnd || waitingForDubBuffer || !video.paused)
+      video && (forceResume || waitingForDubEnd || waitingForDubBuffer || !video.paused)
     );
     transitionInProgress = true;
     const userMuted = video
@@ -3222,6 +3240,58 @@
     }
   }
 
+  function handleBlockBoundaryReached(video, blk, isEnded = false) {
+    if (!blk) return;
+    const nowTime = video ? video.currentTime : 0;
+    const blockEnd = getEffectiveBlockEnd(blk, video);
+    const dubStillSpeaking = 
+      shouldUseAiDub() && 
+      activeDubCueIdx >= 0 && 
+      loadedDubCueKey !== "" && 
+      !dubAudio.paused && 
+      !dubAudio.ended;
+    
+    if (dubStillSpeaking) {
+      const checkThreshold = isEnded ? blockEnd : Math.min(cues[activeDubCueIdx]?.end - 0.05, blockEnd - 0.05);
+      if (isEnded || nowTime >= checkThreshold) {
+        const totalPasses = settings.numPlaybacks || 1;
+        if (currentPassIdx < totalPasses - 1) {
+          pendingBlockTransition = {
+            nextBlockIdx: currentBlockIdx,
+            nextPassIdx: currentPassIdx + 1,
+            seekTarget: blk.start
+          };
+        } else if (currentBlockIdx < blocks.length - 1) {
+          const nextIdx = currentBlockIdx + 1;
+          pendingBlockTransition = {
+            nextBlockIdx: nextIdx,
+            nextPassIdx: 0,
+            seekTarget: blocks[nextIdx].start
+          };
+        } else {
+          pendingBlockTransition = { finish: true };
+        }
+        waitingForDubEnd = true;
+        if (video) video.pause();
+        return;
+      }
+    }
+
+    const totalPasses = settings.numPlaybacks || 1;
+    if (currentPassIdx < totalPasses - 1) {
+      runTransition(currentBlockIdx, currentPassIdx + 1, blk.start, isEnded);
+    } else if (currentBlockIdx < blocks.length - 1) {
+      const nextIdx = currentBlockIdx + 1;
+      runTransition(nextIdx, 0, blocks[nextIdx].start, isEnded);
+    } else {
+      currentPassIdx = 0;
+      loopActive = false;
+      setDubMuteActive(false, video);
+      if (video) video.playbackRate = 1.0;
+      syncLoopTickerState();
+      updateHud();
+    }
+  }
   function startLoopTicker() {
     tickTimer = setInterval(() => {
       const video = getVideoElement();
@@ -3270,6 +3340,12 @@
       const blk = blocks[currentBlockIdx];
       if (!blk) return;
 
+      // Check for video.ended event to handle last segment reliably
+      if (video.ended && !waitingForDubEnd && !waitingForDubBuffer && !transitionInProgress) {
+        handleBlockBoundaryReached(video, blk, true);
+        return;
+      }
+
       // Enforce speed in case YouTube resets it
       const expectedSpeed = getDesiredVideoPlaybackRate(nowTime);
       if (Math.abs(video.playbackRate - expectedSpeed) > 0.01) {
@@ -3280,8 +3356,8 @@
 
       if (nowTime > blocks[blocks.length - 1].end + 0.5) return;
 
-      const endThreshold =
-        blk.end - Math.min(0.14, 0.04 * (video.playbackRate || 1));
+      const blockEnd = getEffectiveBlockEnd(blk, video);
+      const endThreshold = blockEnd - Math.min(0.14, 0.04 * (video.playbackRate || 1));
       const dubStillSpeaking =
         shouldUseAiDub() &&
         activeDubCueIdx >= 0 &&
@@ -3402,6 +3478,13 @@
       currentPassResult = null;
       scheduleTranslationBatches();
       applyPassSettings(0);
+    });
+    video.addEventListener("ended", () => {
+      if (!settings.enabled || !loopActive || manualSeeking || transitionInProgress) return;
+      const blk = blocks[currentBlockIdx];
+      if (blk) {
+        handleBlockBoundaryReached(video, blk, true);
+      }
     });
   }
 
