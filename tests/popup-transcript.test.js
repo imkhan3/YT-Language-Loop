@@ -247,6 +247,25 @@ test("subtitle size loads clamped, updates its percentage, and persists", async 
   assert.equal(invalid.element("subtitleScaleValue").textContent, "100%");
 });
 
+test("dub volume loads clamped, updates its percentage, and persists", async () => {
+  const h = createHarness({ ttsSettings: { dubVolume: 1.75 } }, true);
+  await h.hooks.init();
+  assert.equal(Number(h.element("dubVolume").value), 1.5);
+  assert.equal(h.element("dubVolumeValue").textContent, "150%");
+  h.element("dubVolume").value = "0.6";
+  await h.element("dubVolume").dispatch("input");
+  assert.equal(h.element("dubVolumeValue").textContent, "60%");
+  assert.equal(h.stored.ttsSettings.dubVolume, 0.6);
+  h.element("dubVolume").value = "1.2";
+  await h.element("dubVolume").dispatch("input");
+  assert.equal(h.element("dubVolumeValue").textContent, "120%");
+  await h.element("dubVolume").dispatch("change");
+  assert.equal(h.stored.ttsSettings.dubVolume, 1.2);
+  const invalid = createHarness({ ttsSettings: { dubVolume: "invalid" } }, true);
+  await invalid.hooks.init();
+  assert.equal(invalid.element("dubVolumeValue").textContent, "100%");
+});
+
 test("popup saves preserve HUD preferences, including changes while open", async () => {
   const h = createHarness({ settings: { mobileSubtitleBottomPct: 24.5, mobileTabTopPct: 67,
     hudMinimized: true } }, true);

@@ -26,7 +26,8 @@
     azureKey: "",
     azureRegion: "eastus",
     azureVoice: "ar-SA-HamedNeural",
-    overflowBehavior: "speedup"
+    overflowBehavior: "speedup",
+    dubVolume: 1.0
   };
   const TRANSLATION_BATCH_SIZE = 25;
 
@@ -73,6 +74,7 @@
   let preloadAudio = new Audio();
   preloadAudio.preload = "auto";
   preloadAudio.preservesPitch = true;
+  const dubGainNodes = new WeakMap();
   let preloadedDubCueKey = "";
   let preloadPromise = null;
   let cancelDubPreload = null;
@@ -723,6 +725,69 @@
 
   function clampNumber(value, min, max, fallback) {
     return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+  }
+
+  function ensureAudioGainNode(audio) {
+    if (dubGainNodes.has(audio)) {
+      const { context, gainNode } = dubGainNodes.get(audio);
+      if (context && typeof context.resume === "function") {
+        try {
+          context.resume();
+        } catch (err) {
+          // Context may not be resumable; continue anyway
+        }
+      }
+      return gainNode;
+    }
+
+    if (!warmAudioContext || typeof warmAudioContext.createMediaElementSource !== "function" ||
+        typeof warmAudioContext.createGain !== "function") {
+      return null;
+    }
+
+    try {
+      const context = warmAudioContext;
+      const source = context.createMediaElementSource(audio);
+      const gainNode = context.createGain();
+      source.connect(gainNode);
+      gainNode.connect(context.destination);
+      
+      dubGainNodes.set(audio, { context, gainNode });
+      
+      if (typeof context.resume === "function") {
+        try {
+          context.resume();
+        } catch (err) {
+          // Ignore context resume errors
+        }
+      }
+      
+      return gainNode;
+    } catch (err) {
+      console.warn("[YT Lang Loop] Could not create audio gain node:", err);
+      return null;
+    }
+  }
+
+  function applyDubAudioVolume(audio = dubAudio, video = getVideoElement()) {
+    const scale = clampNumber(Number(ttsSettings.dubVolume), 0.5, 1.5, 1.0);
+    const baseVol = clampNumber(Number(video?.volume), 0, 1, 1);
+
+    if (dubGainNodes.has(audio) || scale > 1) {
+      try {
+        const gainNode = ensureAudioGainNode(audio);
+        if (gainNode) {
+          audio.volume = baseVol;
+          gainNode.gain.value = scale;
+          return;
+        }
+      } catch (err) {
+        console.warn("[YT Lang Loop] Error applying gain node:", err);
+      }
+    }
+
+    // Fallback: scale <= 1, use audio.volume directly
+    audio.volume = clampNumber(baseVol * scale, 0, 1, baseVol);
   }
 
   function samePlaybackSettings(previous, next) {
@@ -1919,7 +1984,7 @@
         );
       }
       audio.playbackRate = playbackRate;
-      audio.volume = video.volume;
+      applyDubAudioVolume(audio, video);
       finishedDubCueKey = "";
       loadedDubCueKey = key;
       if (typeof audio.play !== "function") throw new Error("Synthesized audio playback is unavailable");
@@ -3307,7 +3372,7 @@
       } else if (!dubMuteActive && !transitionMutingVideo) {
         videoMutedBeforeDub = video.muted;
       }
-      if (dubMuteActive) dubAudio.volume = video.volume;
+      if (dubMuteActive) applyDubAudioVolume(dubAudio, video);
     });
     video.addEventListener("seeking", () => {
       if (transitionInProgress || programmaticSeekTarget !== null ||
@@ -3520,7 +3585,10 @@
       ...(voicesByLang ? { voicesByLang } : {}),
       overflowBehavior: ["speedup", "pause"].includes(stored.overflowBehavior)
         ? stored.overflowBehavior
-        : DEFAULT_TTS_SETTINGS.overflowBehavior
+        : DEFAULT_TTS_SETTINGS.overflowBehavior,
+      dubVolume: typeof stored.dubVolume === "number" && Number.isFinite(stored.dubVolume)
+        ? clampNumber(stored.dubVolume, 0.5, 1.5, DEFAULT_TTS_SETTINGS.dubVolume)
+        : DEFAULT_TTS_SETTINGS.dubVolume
     };
   }
 
@@ -3713,13 +3781,35 @@
 
     let geminiSettingsChanged = false;
     if (changes.ttsSettings) {
+      const previousTts = ttsSettings;
+      const newTtsSettings = normalizeTtsSettings(changes.ttsSettings.newValue);
+      
+      // Check if only dubVolume and/or overflowBehavior changed
+      const onlySafeSettingsChanged = 
+        previousTts.voice === newTtsSettings.voice &&
+        previousTts.azureKey === newTtsSettings.azureKey &&
+        previousTts.azureRegion === newTtsSettings.azureRegion &&
+        previousTts.dubMode === newTtsSettings.dubMode &&
+        previousTts.geminiApiKey === newTtsSettings.geminiApiKey &&
+        previousTts.geminiModel === newTtsSettings.geminiModel &&
+        (previousTts.dubVolume !== newTtsSettings.dubVolume || 
+         previousTts.overflowBehavior !== newTtsSettings.overflowBehavior);
+      
+      if (onlySafeSettingsChanged) {
+        ttsSettings = newTtsSettings;
+        const video = getVideoElement();
+        if (dubAudio && video) {
+          applyDubAudioVolume(dubAudio, video);
+        }
+        return;
+      }
+      
       lastAppliedPassConfig = null;
       passConfigRevision++;
       const previousVoice = getActiveAzureVoice();
-      const previousGeminiKey = ttsSettings.geminiApiKey;
-      const previousGeminiModel = ttsSettings.geminiModel;
-      const previousTts = ttsSettings;
-      ttsSettings = normalizeTtsSettings(changes.ttsSettings.newValue);
+      const previousGeminiKey = previousTts.geminiApiKey;
+      const previousGeminiModel = previousTts.geminiModel;
+      ttsSettings = newTtsSettings;
       geminiSettingsChanged = ttsSettings.geminiApiKey !== previousGeminiKey ||
         ttsSettings.geminiModel !== previousGeminiModel;
       if (geminiSettingsChanged) {

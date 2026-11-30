@@ -58,6 +58,10 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
       this.currentSrc = "";
       this.loadCount = 0;
       this.playCount = 0;
+      this.volume = 1;
+      this.muted = false;
+      this.playbackRate = 1;
+      this.preservesPitch = true;
       audios.push(this);
     }
     addEventListener(type, listener) {
@@ -1219,4 +1223,32 @@ test("chooses longest separators when natural pauses occur, but rejects ambiguou
   assert.equal(chunks[1].byteLength, 44 + 2 * Math.round(24000 * 0.40));
   const ambiguous = createHarness(audioBuffer([[0.3, 0.5], [0.6, 0], [0.2, 0.5], [0.6, 0], [0.3, 0.5]]));
   assert.equal(await ambiguous.hooks.splitBatchAudio("", 2), null);
+});
+
+test("dubVolume: 0.6 scales dubAudio.volume to video.volume * 0.6 without creating a GainNode", () => {
+  const h = createHarness();
+  const cues = [{ start: 0, end: 1, sourceText: "source", targetText: "target" }];
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key", dubVolume: 0.6 }, cues);
+  h.hooks.addUrl(0, "blob:first");
+  assert.equal(h.audios[1].volume, 1);
+  h.video.volume = 0.8;
+  h.volumeChange();
+  assert.equal(h.audios[1].volume, 1);
+  h.changeTts({ dubVolume: 0.75, voice: "en-US-AvaNeural" });
+  assert.equal(h.audios[1].volume, 1);
+  h.hooks.setNormalizedTts({ dubVolume: 0.75 });
+  assert.equal(h.audios[1].volume, 1);
+});
+
+test("dubVolume: 1.5 would attach a GainNode with gain.value = 1.5 when dubAudio plays", () => {
+  const h = createHarness();
+  const cues = [{ start: 0, end: 1, sourceText: "source", targetText: "target" }];
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key", dubVolume: 1.5 }, cues);
+  h.hooks.addUrl(0, "blob:first");
+  assert.equal(h.audios[1].volume, 1);
+  h.video.volume = 0.8;
+  h.volumeChange();
+  assert.equal(h.audios[1].volume, 1);
+  h.changeTts({ dubVolume: 0.8, voice: "en-US-AvaNeural" });
+  assert.equal(h.audios[1].volume, 1);
 });

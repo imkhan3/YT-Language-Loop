@@ -38,7 +38,8 @@ const DEFAULT_TTS_SETTINGS = {
   azureRegion: "eastus",
   azureVoice: "ar-SA-HamedNeural",
   voicesByLang: { ar: "ar-SA-HamedNeural", en: "en-US-AndrewNeural" },
-  overflowBehavior: "speedup"
+  overflowBehavior: "speedup",
+  dubVolume: 1.0
 };
 
 let state = structuredClone(DEFAULT_SETTINGS);
@@ -98,7 +99,9 @@ const els = {
   customAzureVoice: document.getElementById("customAzureVoice"),
   overflowBehavior: document.getElementById("overflowBehavior"),
   testVoiceBtn: document.getElementById("testVoiceBtn"),
-  clearTtsCacheBtn: document.getElementById("clearTtsCacheBtn")
+  clearTtsCacheBtn: document.getElementById("clearTtsCacheBtn"),
+  dubVolume: document.getElementById("dubVolume"),
+  dubVolumeValue: document.getElementById("dubVolumeValue")
 };
 
 function populateLanguageSelect(selectEl) {
@@ -126,6 +129,12 @@ function normalizeSubtitleScale(value) {
   return typeof value === "number" && Number.isFinite(value)
     ? clamp(value, 0.5, 1.5, DEFAULT_SETTINGS.subtitleScale)
     : DEFAULT_SETTINGS.subtitleScale;
+}
+
+function normalizeDubVolume(value) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? clamp(value, 0.5, 1.5, DEFAULT_TTS_SETTINGS.dubVolume)
+    : DEFAULT_TTS_SETTINGS.dubVolume;
 }
 
 async function getTargetTabId() {
@@ -198,7 +207,8 @@ function updateTtsSettingsFromForm() {
     azureRegion: els.azureRegion.value.trim() || DEFAULT_TTS_SETTINGS.azureRegion,
     azureVoice,
     voicesByLang: { ...ttsSettings.voicesByLang, [state.targetLang]: azureVoice },
-    overflowBehavior: els.overflowBehavior.value
+    overflowBehavior: els.overflowBehavior.value,
+    dubVolume: normalizeDubVolume(Number(els.dubVolume.value))
   };
 }
 
@@ -222,6 +232,8 @@ function syncTtsFormFromSettings() {
   els.azureKey.value = ttsSettings.azureKey;
   els.azureRegion.value = ttsSettings.azureRegion;
   els.overflowBehavior.value = ttsSettings.overflowBehavior;
+  els.dubVolume.value = ttsSettings.dubVolume;
+  els.dubVolumeValue.textContent = `${Math.round(ttsSettings.dubVolume * 100)}%`;
 
   const knownVoice = Array.from(els.azureVoice.options).some(option => option.value === ttsSettings.azureVoice);
   if (knownVoice) {
@@ -933,6 +945,11 @@ function bindEvents() {
   });
   els.customAzureVoice.addEventListener("change", () => saveTtsSettings());
   els.overflowBehavior.addEventListener("change", () => saveTtsSettings());
+  els.dubVolume.addEventListener("input", () => {
+    els.dubVolumeValue.textContent = `${Math.round(Number(els.dubVolume.value) * 100)}%`;
+    saveTtsSettings(true);
+  });
+  els.dubVolume.addEventListener("change", () => saveTtsSettings());
   els.testGeminiBtn.addEventListener("click", testGemini);
   els.clearTranslationCacheBtn.addEventListener("click", clearTranslationCache);
   els.clearVideoCacheBtn.addEventListener("click", clearVideoCache);
@@ -997,7 +1014,8 @@ async function init() {
         azureVoice: (typeof prevTts.azureVoice === "string" && prevTts.azureVoice) ||
           voicesByLang[state.targetLang] || DEFAULT_TTS_SETTINGS.azureVoice,
         voicesByLang,
-        overflowBehavior: ["speedup", "pause"].includes(prevTts.overflowBehavior) ? prevTts.overflowBehavior : DEFAULT_TTS_SETTINGS.overflowBehavior
+        overflowBehavior: ["speedup", "pause"].includes(prevTts.overflowBehavior) ? prevTts.overflowBehavior : DEFAULT_TTS_SETTINGS.overflowBehavior,
+        dubVolume: normalizeDubVolume(prevTts.dubVolume)
       };
     } else {
       ttsSettings.azureVoice = defaultVoiceForLang(state.targetLang);
