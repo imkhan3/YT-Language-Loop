@@ -131,8 +131,8 @@
     toggleBtn: null,
     prevBtn: null,
     nextBtn: null,
-    prevPassBtn: null,
-    nextPassBtn: null,
+    prevCueBtn: null,
+    nextCueBtn: null,
     loadSrtBtn: null,
     clearSrtBtn: null,
     mobileTabBtn: null,
@@ -2384,26 +2384,37 @@
     return -1;
   }
 
-  function stepPass(delta) {
-    if (blocks.length === 0) return;
-    const totalPasses = settings.numPlaybacks || 1;
-    if (delta > 0) {
-      if (currentPassIdx < totalPasses - 1) {
-        runTransition(currentBlockIdx, currentPassIdx + 1, blocks[currentBlockIdx].start);
-      } else if (currentBlockIdx < blocks.length - 1) {
-        const nextBlockIdx = currentBlockIdx + 1;
-        runTransition(nextBlockIdx, 0, blocks[nextBlockIdx].start);
+  function stepCue(delta) {
+    if (cues.length === 0) return;
+    const now = getVideoElement()?.currentTime ?? 0;
+    const idx = findCueIndexForTime(now);
+    let targetIdx;
+    if (idx >= 0) {
+      targetIdx = clampNumber(idx + delta, 0, cues.length - 1, 0);
+    } else if (delta > 0) {
+      let found = -1;
+      for (let i = 0; i < cues.length; i++) {
+        if (cues[i].start > now) {
+          found = i;
+          break;
+        }
       }
-    } else if (delta < 0) {
-      if (currentPassIdx > 0) {
-        runTransition(currentBlockIdx, currentPassIdx - 1, blocks[currentBlockIdx].start);
-      } else if (currentBlockIdx > 0) {
-        const previousBlockIdx = currentBlockIdx - 1;
-        runTransition(previousBlockIdx, totalPasses - 1, blocks[previousBlockIdx].start);
-      } else {
-        runTransition(0, 0, blocks[0].start);
+      targetIdx = found >= 0 ? found : cues.length - 1;
+    } else {
+      let found = -1;
+      for (let i = cues.length - 1; i >= 0; i--) {
+        if (cues[i].start < now - 0.1) {
+          found = i;
+          break;
+        }
       }
+      targetIdx = found >= 0 ? found : 0;
     }
+    const targetCue = cues[targetIdx];
+    const targetBlockIdx = findBlockIndexForTime(targetCue.start);
+    const nextPassIdx = targetBlockIdx === currentBlockIdx ? currentPassIdx : 0;
+    runTransition(targetBlockIdx, nextPassIdx, targetCue.start);
+    scheduleTranslationBatches();
   }
 
   function buildTranscriptPayload() {
@@ -2818,17 +2829,17 @@
     nextBtn.title = "Next subtitle segment";
     nextBtn.setAttribute("aria-label", nextBtn.title);
 
-    const prevPassBtn = document.createElement("button");
-    prevPassBtn.type = "button";
-    prevPassBtn.textContent = "◀ Pass";
-    prevPassBtn.title = "Previous pass";
-    prevPassBtn.setAttribute("aria-label", prevPassBtn.title);
+    const prevCueBtn = document.createElement("button");
+    prevCueBtn.type = "button";
+    prevCueBtn.textContent = "◀ Sub";
+    prevCueBtn.title = "Previous subtitle";
+    prevCueBtn.setAttribute("aria-label", prevCueBtn.title);
 
-    const nextPassBtn = document.createElement("button");
-    nextPassBtn.type = "button";
-    nextPassBtn.textContent = "Pass ▶";
-    nextPassBtn.title = "Next pass";
-    nextPassBtn.setAttribute("aria-label", nextPassBtn.title);
+    const nextCueBtn = document.createElement("button");
+    nextCueBtn.type = "button";
+    nextCueBtn.textContent = "Sub ▶";
+    nextCueBtn.title = "Next subtitle";
+    nextCueBtn.setAttribute("aria-label", nextCueBtn.title);
 
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
@@ -2931,16 +2942,16 @@
       runTransition(idx, 0, blocks[idx].start);
     });
 
-    prevPassBtn.addEventListener("click", (e) => {
+    prevCueBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       unlockDubAudio();
-      stepPass(-1);
+      stepCue(-1);
     });
 
-    nextPassBtn.addEventListener("click", (e) => {
+    nextCueBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       unlockDubAudio();
-      stepPass(1);
+      stepCue(1);
     });
 
     toggleBtn.addEventListener("click", (e) => {
@@ -2962,8 +2973,8 @@
 
     actions.appendChild(prevBtn);
     actions.appendChild(nextBtn);
-    actions.appendChild(prevPassBtn);
-    actions.appendChild(nextPassBtn);
+    actions.appendChild(prevCueBtn);
+    actions.appendChild(nextCueBtn);
     actions.appendChild(toggleBtn);
     actions.appendChild(loadSrtBtn);
     actions.appendChild(clearSrtBtn);
@@ -3023,8 +3034,8 @@
       toggleBtn,
       prevBtn,
       nextBtn,
-      prevPassBtn,
-      nextPassBtn,
+      prevCueBtn,
+      nextCueBtn,
       loadSrtBtn,
       clearSrtBtn,
       mobileTabBtn,

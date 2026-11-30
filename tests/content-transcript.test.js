@@ -976,7 +976,7 @@ test("seeks through block transitions and rejects invalid requests", async () =>
   assert.equal((await h.message({ type: "YTLL_SEEK_TO_TIME", time: 1 })).ok, false);
 });
 
-test("HUD pass controls navigate passes and block boundaries", async () => {
+test("HUD subtitle controls navigate cues, preserve passes within blocks, and handle gaps and boundaries", async () => {
   for (const mobile of [false, true]) {
     const h = createHarness({ player: true, mobile });
     h.hooks.seed("video1", [
@@ -988,12 +988,13 @@ test("HUD pass controls navigate passes and block boundaries", async () => {
     const root = (mobile ? h.documentElement : h.player).children
       .find(child => child.id === "yt-lang-loop-hud");
     const actions = root.children.find(child => child.className === "ytll-actions");
-    const prev = actions.children.find(child => child.textContent === "◀ Pass");
-    const next = actions.children.find(child => child.textContent === "Pass ▶");
-    assert.equal(prev.title, "Previous pass");
+    const prev = actions.children.find(child => child.textContent === "◀ Sub");
+    const next = actions.children.find(child => child.textContent === "Sub ▶");
+    assert.equal(prev.title, "Previous subtitle");
     assert.equal(prev["aria-label"], prev.title);
-    assert.equal(next.title, "Next pass");
+    assert.equal(next.title, "Next subtitle");
     assert.equal(next["aria-label"], next.title);
+    assert.equal(actions.children.some(child => child.textContent === "◀ Pass" || child.textContent === "Pass ▶"), false);
     let bubbled = 0;
     root.addEventListener("click", () => { bubbled++; });
     const click = async button => {
@@ -1005,28 +1006,26 @@ test("HUD pass controls navigate passes and block boundaries", async () => {
       assert.equal(h.video.currentTime, time);
     };
 
-    await click(next); check(0, 1, 0.75);
-    await click(next); check(0, 2, 0.75);
-    await click(next); check(1, 0, 5.75);
-    await click(prev); check(0, 2, 0.75);
-    await click(prev); check(0, 1, 0.75);
-    await click(prev); check(0, 0, 0.75);
+    await click(next); check(0, 0, 1);
+    await click(next); check(0, 0, 3);
+    await click(next); check(1, 0, 6);
+    await click(prev); check(0, 0, 3);
+    await click(prev); check(0, 0, 1);
+    await click(prev); check(0, 0, 1);
     h.video.currentTime = 1.5;
-    await click(prev); check(0, 0, 0.75);
+    await click(prev); check(0, 0, 1);
     await click(next);
     await click(next);
     await click(next);
-    await click(next);
-    await click(next);
-    check(1, 2, 5.75);
+    check(1, 0, 6);
     h.video.currentTime = 6.5;
-    await click(next); check(1, 2, 6.5);
+    await click(next); check(1, 0, 6);
     assert.equal(bubbled, 0);
 
     h.hooks.seed("video1", []);
     await click(prev);
     await click(next);
-    assert.equal(h.video.currentTime, 6.5);
+    assert.equal(h.video.currentTime, 6);
   }
 });
 
@@ -1050,9 +1049,8 @@ test("HUD segment controls navigate blocks and reset passes", async () => {
     assert.equal(next.title, "Next subtitle segment");
     assert.equal(next["aria-label"], next.title);
     assert.deepEqual(actions.children.slice(0, 4).map(child => child.textContent),
-      ["◀ Seg", "Seg ▶", "◀ Pass", "Pass ▶"]);
-    assert.equal(actions.children.some(child => child.textContent === "Repeat"), false);
-    assert.equal(actions.children.some(child => child.textContent === "◀ Sub" || child.textContent === "Sub ▶"), false);
+      ["◀ Seg", "Seg ▶", "◀ Sub", "Sub ▶"]);
+    assert.equal(actions.children.some(child => child.textContent === "◀ Pass" || child.textContent === "Pass ▶"), false);
     let bubbled = 0;
     root.addEventListener("click", () => { bubbled++; });
     const click = async button => {
@@ -1064,11 +1062,8 @@ test("HUD segment controls navigate blocks and reset passes", async () => {
       assert.equal(h.video.currentTime, time);
     };
 
-    await click(actions.children.find(child => child.textContent === "Pass ▶"));
-    check(0, 1, 0.75);
     await click(next); check(1, 0, 5.75);
-    await click(actions.children.find(child => child.textContent === "Pass ▶"));
-    check(1, 1, 5.75);
+    await click(next); check(1, 0, 5.75);
     await click(prev); check(0, 0, 0.75);
     await click(prev); check(0, 0, 0.75);
     await click(next); check(1, 0, 5.75);
