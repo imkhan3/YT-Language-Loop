@@ -303,8 +303,8 @@
   left: 50%;
   right: auto;
   transform: translateX(-50%);
-  bottom: 56px;
-  z-index: 55;
+  bottom: 12%;
+  z-index: 1990;
   width: max-content;
   max-width: calc(100% - 24px);
   padding: 8px 14px;
@@ -318,18 +318,17 @@
   text-align: center;
   text-shadow: 0 1px 2px #000000;
   white-space: pre-wrap;
-  pointer-events: none;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: ns-resize;
+  user-select: none;
 }
 
 @media (max-width: 700px), (max-height: 500px) and (pointer: coarse) {
   #yt-lang-loop-subtitle {
-    bottom: 12%;
     max-width: calc(100% - 16px);
     padding: 6px 10px;
     font-size: calc(clamp(13px, 3.2vw, 20px) * var(--ytll-sub-scale, 1));
-    pointer-events: auto;
-    touch-action: none;
-    cursor: ns-resize;
   }
 }
 

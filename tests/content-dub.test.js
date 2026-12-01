@@ -923,7 +923,7 @@ test("seekAndWait ignores seeked events far from the target and still times out"
   h.emitVideo("seeked");
   await Promise.resolve();
   assert.equal(finished, false);
-  h.fireTimers(1500);
+  h.fireTimers(2500);
   await timedSeek;
   assert.equal(finished, true);
 });
@@ -966,8 +966,8 @@ test("delayed seek events and ticker jumps near a transition preserve the dub", 
   }
 });
 
-test("manual scrubs at least one second away or after grace reset the pass and dub", async () => {
-  for (const [elapsed, position] of [[500, 3], [1200, 2.5]]) {
+test("manual scrubs at least 1.8 seconds away or after grace reset the pass and dub", async () => {
+  for (const [elapsed, position] of [[500, 4], [2300, 2.5]]) {
     const h = createHarness();
     const cues = [{ start: 2, end: 10, sourceText: "source", targetText: "target" }];
     h.hooks.setup({ playbacks: passes, numPlaybacks: 3 },
@@ -1004,11 +1004,52 @@ test("ticker detects a manual jump beyond the transition grace distance", async 
   h.hooks.setTickerState("video1", true, true, false, false);
   await h.hooks.runTransition(0, 1, 1.97);
   h.advanceClock(500);
-  h.advanceTo(3.1);
+  h.advanceTo(4.5);
   const request = h.hooks.playbackRequest();
   h.tick();
   assert.equal(h.hooks.currentPass(), 0);
   assert.equal(h.hooks.playbackRequest(), request + 1);
+});
+
+test("delayed keyframe seek 1.2s from the target does not restart the dub or pass", async () => {
+  const h = createHarness();
+  const cues = [{ start: 2, end: 10, sourceText: "source", targetText: "target" }];
+  h.hooks.setup({ playbacks: passes, numPlaybacks: 3 },
+    { dubMode: "force", azureKey: "key" }, cues);
+  h.hooks.addUrl(0, "blob:first");
+  h.hooks.attachVideoListeners();
+  h.hooks.setTickerState("video1", true, true, false, false);
+  await h.hooks.applyPassSettings(0);
+  h.video.paused = false;
+  await h.hooks.runTransition(0, 1, 2);
+  await new Promise(resolve => setImmediate(resolve));
+  const request = h.hooks.playbackRequest();
+
+  h.advanceTo(3.2);
+  h.advanceClock(1500);
+  h.emitVideo("seeking");
+  h.emitVideo("seeked");
+  assert.equal(h.hooks.currentPass(), 1);
+  assert.equal(h.hooks.playbackRequest(), request);
+});
+
+test("ended final block on pass 0 still transitions to the next pass", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes, numPlaybacks: 3 }, { dubMode: "off" }, [
+    { start: 2, end: 10, sourceText: "source", targetText: "target" }
+  ]);
+  h.hooks.attachVideoListeners();
+  h.hooks.setTickerState("video1", true, true, false, false);
+  h.video.duration = 10;
+  h.advanceTo(10);
+  h.video.ended = true;
+  h.video.paused = true;
+  const playCount = h.video.playCount;
+  h.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.currentPass(), 1);
+  assert.ok(h.video.currentTime < 2);
+  assert.equal(h.video.playCount, playCount + 1);
 });
 
 test("auto dubbing reuses source audio when no native target track exists", async () => {

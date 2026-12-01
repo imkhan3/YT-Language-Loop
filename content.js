@@ -59,6 +59,7 @@
   let manualSeeking = false;
   let lastTickTime = null;
   let lastProgrammaticSeekTo = null;
+  let lastPostTransitionTime = null;
   let usingSrt = false;
   let usingGeneratedSrt = false;
   let captionLoadError = "";
@@ -124,6 +125,7 @@
   let dismissedAlertKey = "";
   let lastAlertKey = "";
   let subtitleDrag = null;
+  let suppressNextSubtitleClick = false;
   let tabDrag = null;
 
   let hud = {
@@ -1169,7 +1171,7 @@
   function getEffectiveBlockEnd(block, video) {
     let end = block.end;
     if (block.index === blocks.length - 1 && video && Number.isFinite(video.duration) && video.duration > 0) {
-      const safeEnd = Math.max(block.start + 0.1, video.duration - 0.25);
+      const safeEnd = Math.max(block.start + 0.1, video.duration - 0.45);
       end = Math.min(end, safeEnd);
     }
     return end;
@@ -2358,7 +2360,7 @@
 
       programmaticSeekTarget = target;
       video.addEventListener("seeked", onSeeked);
-      timer = setTimeout(finish, 1500);
+      timer = setTimeout(finish, 2500);
       video.currentTime = target;
     });
   }
@@ -2413,8 +2415,9 @@
       if (video) video.muted = shouldUseAiDub() ? true : userMuted;
       transitionMutingVideo = false;
       programmaticSeekTarget = null;
-      ignoreManualSeekUntil = Date.now() + 1200;
+      ignoreManualSeekUntil = Date.now() + 2200;
       lastProgrammaticSeekTo = seekTarget === null ? (video ? video.currentTime : null) : Math.max(0, seekTarget);
+      lastPostTransitionTime = video ? video.currentTime : lastProgrammaticSeekTo;
       lastTickTime = video ? video.currentTime : null;
       manualSeeking = false;
       transitionInProgress = false;
@@ -2455,9 +2458,9 @@
   }
 
   function isWithinProgrammaticSeekGrace(timeSec) {
-    return Date.now() < ignoreManualSeekUntil &&
-      lastProgrammaticSeekTo !== null &&
-      Math.abs(timeSec - lastProgrammaticSeekTo) < 1.0;
+    if (Date.now() >= ignoreManualSeekUntil) return false;
+    return (lastProgrammaticSeekTo !== null && Math.abs(timeSec - lastProgrammaticSeekTo) < 1.8) ||
+      (lastPostTransitionTime !== null && Math.abs(timeSec - lastPostTransitionTime) < 1.5);
   }
 
   function findBlockIndexForTime(timeSec) {
@@ -2584,12 +2587,8 @@
     overlay.style?.setProperty?.("--ytll-sub-scale",
       String(clampNumber(Number(settings.subtitleScale), 0.5, 1.5, 1)));
     if (overlay.style) {
-      if (isMobileLayout()) {
-        overlay.style.bottom = `${subtitleDrag?.value ??
-          clampNumber(Number(settings.mobileSubtitleBottomPct), 4, 82, 12)}%`;
-      } else {
-        overlay.style.removeProperty?.("bottom");
-      }
+      overlay.style.bottom = `${subtitleDrag?.value ??
+        clampNumber(Number(settings.mobileSubtitleBottomPct), 4, 82, 12)}%`;
     }
     const video = getVideoElement();
     const subMode = getPassConfig(currentPassIdx).subMode;
@@ -2771,12 +2770,13 @@
     alertBanner.root.hidden = !settings.enabled || !currentVideoId || !key || dismissedAlertKey === key;
   }
 
-  function bindMobileVerticalDrag(element, start, move, finish) {
+  function bindMobileVerticalDrag(element, start, move, finish, options = {}) {
+    const { mobileOnly = true } = options;
     const pointerEvents = typeof window.PointerEvent === "function";
     let active = null;
     const findTouch = (touches, id) => Array.from(touches || []).find(touch => touch.identifier === id);
     element.addEventListener(pointerEvents ? "pointerdown" : "touchstart", event => {
-      if (!isMobileLayout() || active || event.isPrimary === false ||
+      if ((mobileOnly && !isMobileLayout()) || active || event.isPrimary === false ||
           (event.button !== undefined && event.button !== 0)) return;
       const point = pointerEvents ? event : event.changedTouches?.[0];
       if (!point || !Number.isFinite(point.clientY)) return;
@@ -3101,11 +3101,15 @@
     subtitleOverlay.appendChild(subtitleTargetLine);
     subtitleOverlay.appendChild(subtitleSourceLine);
     subtitleOverlay.addEventListener("click", event => {
-      if (!isMobileLayout()) return;
       event.preventDefault();
       event.stopPropagation();
+      if (suppressNextSubtitleClick) suppressNextSubtitleClick = false;
     });
+    for (const type of ["touchstart", "touchmove", "mousedown"]) {
+      subtitleOverlay.addEventListener(type, event => event.stopPropagation(), { passive: true });
+    }
     bindMobileVerticalDrag(subtitleOverlay, (startY, event) => {
+      suppressNextSubtitleClick = false;
       event.stopPropagation();
       event.preventDefault();
       const height = document.getElementById("movie_player")?.getBoundingClientRect?.()?.height ||
@@ -3116,6 +3120,7 @@
       if (!subtitleDrag) return;
       event.stopPropagation();
       event.preventDefault();
+      if (Math.abs(subtitleDrag.startY - currentY) >= 4) suppressNextSubtitleClick = true;
       subtitleDrag.value = clampNumber(subtitleDrag.startValue +
         (subtitleDrag.startY - currentY) / subtitleDrag.height * 100, 4, 82, 12);
       if (subtitleOverlay.style) subtitleOverlay.style.bottom = `${subtitleDrag.value}%`;
@@ -3126,7 +3131,7 @@
       subtitleDrag = null;
       saveMobilePosition("mobileSubtitleBottomPct", value);
       renderCustomSubtitle();
-    });
+    }, { mobileOnly: false });
     player.appendChild(subtitleOverlay);
     hudParent.appendChild(root);
 
@@ -3347,6 +3352,22 @@
 
       if (waitingForDubEnd || waitingForDubBuffer) return;
 
+      // video.ended implies paused, so handle it before the paused guard
+      const blk = blocks[currentBlockIdx];
+      if (
+        settings.enabled &&
+        loopActive &&
+        blk &&
+        !manualSeeking &&
+        video.ended &&
+        !waitingForDubEnd &&
+        !waitingForDubBuffer &&
+        !transitionInProgress
+      ) {
+        handleBlockBoundaryReached(video, blk, true);
+        return;
+      }
+
       if (
         video.paused ||
         video.seeking ||
@@ -3357,14 +3378,7 @@
         return;
       }
 
-      const blk = blocks[currentBlockIdx];
       if (!blk) return;
-
-      // Check for video.ended event to handle last segment reliably
-      if (video.ended && !waitingForDubEnd && !waitingForDubBuffer && !transitionInProgress) {
-        handleBlockBoundaryReached(video, blk, true);
-        return;
-      }
 
       // Enforce speed in case YouTube resets it
       const expectedSpeed = getDesiredVideoPlaybackRate(nowTime);

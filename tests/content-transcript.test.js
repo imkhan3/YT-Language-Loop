@@ -408,9 +408,11 @@ test("layout-only settings update subtitle scale and mobile positions without re
   h.setMobile(false);
   h.hooks.ensureHudMounted();
   h.hooks.renderCustomSubtitle();
-  assert.equal(overlay.style.bottom, undefined);
+  assert.equal(overlay.style.bottom, "4%");
   assert.equal(root.style.top, undefined);
   assert.equal(overlay.style["--ytll-sub-scale"], "1.5");
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), mobileSubtitleBottomPct: 33 });
+  assert.equal(overlay.style.bottom, "33%");
 });
 
 test("desktop minimize button persists its state and updates accessible controls", async () => {
@@ -517,6 +519,23 @@ test("subtitle pointer drag persists a clamped position without ticker redraw un
   assert.equal(overlay.style.bottom, "82%");
 });
 
+test("subtitle pointer drag works on desktop and stops propagation", () => {
+  const h = createHarness({ player: true, pointer: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.ensureHudMounted();
+  const overlay = h.player.children.find(child => child.id === "yt-lang-loop-subtitle");
+  let stopped = 0;
+  const stopPropagation = () => { stopped++; };
+  overlay.dispatch("mousedown", { stopPropagation });
+  overlay.dispatch("pointerdown", { pointerId: 1, clientY: 200, button: 0, stopPropagation });
+  overlay.dispatch("pointermove", { pointerId: 1, clientY: 100, stopPropagation });
+  assert.equal(overlay.style.bottom, "37%");
+  overlay.dispatch("pointerup", { pointerId: 1, stopPropagation });
+  assert.equal(h.storageWrites.at(-1).settings.mobileSubtitleBottomPct, 37);
+  assert.ok(stopped >= 4);
+});
+
 test("mobile Loop tab supports drag without swallowing later taps", () => {
   const h = createHarness({ player: true, mobile: true, pointer: true });
   h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
@@ -554,25 +573,43 @@ test("mobile Loop tab supports drag without swallowing later taps", () => {
   assert.equal(h.storageWrites.at(-1).settings.mobileTabTopPct, 12);
 });
 
-test("touch fallback drags subtitles and ignores gestures on desktop", () => {
+test("touch fallback drags subtitles on mobile and desktop but the Loop tab stays mobile-only", () => {
   const h = createHarness({ player: true, mobile: true });
   h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
   h.hooks.setEnabled(true);
   h.hooks.ensureHudMounted();
   const overlay = h.player.children.find(child => child.id === "yt-lang-loop-subtitle");
   const touch = (y, id = 5) => ({ identifier: id, clientY: y });
-  overlay.dispatch("touchstart", { changedTouches: [touch(200)] });
-  overlay.dispatch("touchmove", { touches: [touch(160)] });
-  overlay.dispatch("touchend", { changedTouches: [touch(160)] });
+  let stopped = 0;
+  const stop = () => { stopped++; };
+  overlay.dispatch("touchstart", { changedTouches: [touch(200)], stopPropagation: stop });
+  overlay.dispatch("touchmove", { touches: [touch(160)], stopPropagation: stop });
+  overlay.dispatch("touchend", { changedTouches: [touch(160)], stopPropagation: stop });
   assert.equal(h.storageWrites.at(-1).settings.mobileSubtitleBottomPct, 22);
+  assert.ok(stopped >= 3);
   h.setMobile(false);
   h.hooks.ensureHudMounted();
   h.hooks.renderCustomSubtitle();
-  overlay.dispatch("touchstart", { changedTouches: [touch(200)] });
-  overlay.dispatch("touchmove", { touches: [touch(100)] });
-  overlay.dispatch("touchend", { changedTouches: [touch(100)] });
-  assert.equal(h.storageWrites.length, 1);
-  assert.equal(overlay.style.bottom, undefined);
+  overlay.dispatch("touchstart", { changedTouches: [touch(200)], stopPropagation: stop });
+  overlay.dispatch("touchmove", { touches: [touch(100)], stopPropagation: stop });
+  assert.equal(overlay.style.bottom, "47%");
+  overlay.dispatch("touchend", { changedTouches: [touch(100)], stopPropagation: stop });
+  assert.equal(h.storageWrites.at(-1).settings.mobileSubtitleBottomPct, 47);
+  overlay.dispatch("touchstart", { changedTouches: [touch(200)], stopPropagation: stop });
+  overlay.dispatch("touchmove", { touches: [touch(-5000)], stopPropagation: stop });
+  overlay.dispatch("touchend", { changedTouches: [touch(-5000)], stopPropagation: stop });
+  assert.equal(h.storageWrites.at(-1).settings.mobileSubtitleBottomPct, 82);
+  let prevented = false;
+  overlay.dispatch("click", { stopPropagation: stop, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+
+  const root = h.player.children.find(child => child.id === "yt-lang-loop-hud");
+  const tab = root.children[0];
+  const writes = h.storageWrites.length;
+  tab.dispatch("touchstart", { changedTouches: [touch(300, 9)] });
+  tab.dispatch("touchmove", { touches: [touch(400, 9)] });
+  tab.dispatch("touchend", { changedTouches: [touch(400, 9)] });
+  assert.equal(h.storageWrites.length, writes);
 });
 
 test("captured timedtext only populates the configured source language", async () => {
