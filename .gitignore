@@ -4,3 +4,4 @@ web-ext-artifacts/
 *.xpi
 *.zip
 node_modules/
+codebase_ai_context_*.txt
