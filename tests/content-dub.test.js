@@ -556,6 +556,28 @@ test("per-language voices are filtered, selected, and invalidate cached audio wh
   assert.equal(h.hooks.getActiveAzureVoice(), "en-GB-SoniaNeural");
 });
 
+test("monolingual voices must match the target language, but multilingual and custom voices remain usable", () => {
+  const h = createHarness();
+  const voicesByLang = { ar: "ar-SA-HamedNeural", en: "en-US-AndrewNeural" };
+  h.hooks.setup({ targetLang: "ar" }, {}, []);
+  h.hooks.setNormalizedTts({ azureVoice: "en-US-AndrewNeural", voicesByLang });
+  assert.equal(h.hooks.getActiveAzureVoice(), "ar-SA-HamedNeural");
+  h.hooks.setNormalizedTts({ azureVoice: "en-US-AndrewNeural", voicesByLang: { ar: "en-GB-SoniaNeural" } });
+  assert.equal(h.hooks.getActiveAzureVoice(), "ar-SA-HamedNeural");
+  h.hooks.setNormalizedTts({ azureVoice: "en-US-AndrewMultilingualNeural", voicesByLang });
+  assert.equal(h.hooks.getActiveAzureVoice(), "en-US-AndrewMultilingualNeural");
+  h.hooks.setNormalizedTts({ azureVoice: "MyCustomVoice", voicesByLang });
+  assert.equal(h.hooks.getActiveAzureVoice(), "MyCustomVoice");
+  h.hooks.setup({ targetLang: "en" }, {}, []);
+  h.hooks.setNormalizedTts({ azureVoice: "en-GB-SoniaNeural", voicesByLang });
+  assert.equal(h.hooks.getActiveAzureVoice(), "en-GB-SoniaNeural");
+  h.hooks.setNormalizedTts({ azureVoice: "ar-SA-HamedNeural", voicesByLang: { en: "ar-SA-HamedNeural" } });
+  assert.equal(h.hooks.getActiveAzureVoice(), "en-US-AndrewNeural");
+  h.hooks.setup({ targetLang: "ar-SA" }, {}, []);
+  h.hooks.setNormalizedTts({ azureVoice: "ar-EG-SalmaNeural" });
+  assert.equal(h.hooks.getActiveAzureVoice(), "ar-EG-SalmaNeural");
+});
+
 test("dub synthesis requests use the effective per-language voice", async () => {
   const h = createHarness();
   h.hooks.setup({ targetLang: "en", playbacks: passes }, {}, [
@@ -568,6 +590,18 @@ test("dub synthesis requests use the effective per-language voice", async () => 
   await h.message({ type: "YTLL_TTS_CACHE_CLEARED" });
   const request = h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH");
   assert.equal(request.voice, "en-US-AndrewNeural");
+});
+
+test("Arabic phrase synthesis uses the compatible voice instead of a stale English voice", () => {
+  const h = createHarness();
+  h.hooks.setup({ targetLang: "ar", playbacks: passes }, {
+    dubMode: "force", azureKey: "key", azureVoice: "en-US-AndrewNeural",
+    voicesByLang: { ar: "ar-SA-HamedNeural" }
+  }, [{ start: 0, end: 1, sourceText: "hello", targetText: "مرحبا" }]);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.hooks.ensureDubPrefetchForCurrentBlock();
+  assert.equal(h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH").voice,
+    "ar-SA-HamedNeural");
 });
 
 test("combined language and TTS changes do not prefetch old captions", () => {
@@ -1098,7 +1132,7 @@ test("phrase groups respect punctuation, pause, size, duration, skipped cues and
   h.hooks.setup({ subtitlesPerLoop: 8 }, { phraseGrouping: true }, cues);
   const groups = h.hooks.groups(0);
   assert.deepEqual(Array.from(groups, group => Array.from(group.cueIndices)), [[0, 1, 2], [3], [4], [5], [7]]);
-  assert.deepEqual(Array.from(groups[0].segments, segment => segment.breakBeforeMs), [0, 150, 350]);
+  assert.deepEqual(Array.from(groups[0].segments, segment => segment.breakBeforeMs), [0, 150, 250]);
   assert.deepEqual(Array.from(h.hooks.groups(1)[0].cueIndices), [8]);
   assert.equal(h.hooks.groups(0)[0].key, groups[0].key);
 

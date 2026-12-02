@@ -194,6 +194,14 @@ function selectedAzureVoice() {
     : els.azureVoice.value;
 }
 
+function isVoiceIncompatibleWithTarget(voice, targetLang) {
+  const locale = typeof voice === "string" ? voice.match(/^([a-z]{2,3})-[A-Z]{2}-/i) : null;
+  const target = typeof targetLang === "string" ? targetLang.toLowerCase() : "";
+  const language = locale?.[1].toLowerCase();
+  return Boolean(locale && !/multilingual/i.test(voice) &&
+    target !== language && !target.startsWith(`${language}-`));
+}
+
 function defaultVoiceForLang(language) {
   if (language === "en" || language === "ar") return DEFAULT_TTS_SETTINGS.voicesByLang[language];
   return ttsSettings.azureVoice || DEFAULT_TTS_SETTINGS.azureVoice;
@@ -817,7 +825,9 @@ function syncFormFromState() {
 }
 
 function switchVoiceForTargetLanguage() {
-  ttsSettings.azureVoice = ttsSettings.voicesByLang[state.targetLang] || defaultVoiceForLang(state.targetLang);
+  const voice = ttsSettings.voicesByLang[state.targetLang];
+  ttsSettings.azureVoice = voice && !isVoiceIncompatibleWithTarget(voice, state.targetLang)
+    ? voice : defaultVoiceForLang(state.targetLang);
   syncTtsFormFromSettings();
 }
 
@@ -923,16 +933,11 @@ function bindEvents() {
   });
 
   els.resetBtn.addEventListener("click", async () => {
-    const previousTarget = state.targetLang;
     state = structuredClone(DEFAULT_SETTINGS);
     playbackCache = structuredClone(DEFAULT_SETTINGS.playbacks);
     syncFormFromState();
-    if (state.targetLang !== previousTarget) {
-      switchVoiceForTargetLanguage();
-      await saveSettings(true);
-    } else {
-      await saveSettings();
-    }
+    switchVoiceForTargetLanguage();
+    await saveSettings(true);
     await refreshVideoCacheStatus();
   });
 
@@ -1003,9 +1008,14 @@ async function init() {
         !Array.isArray(prevTts.voicesByLang) ? prevTts.voicesByLang : null;
       const voicesByLang = {
         ...DEFAULT_TTS_SETTINGS.voicesByLang,
-        ...Object.fromEntries(Object.entries(savedVoices || {}).filter(([, voice]) => typeof voice === "string"))
+        ...Object.fromEntries(Object.entries(savedVoices || {})
+          .filter(([, voice]) => typeof voice === "string")
+          .map(([language, voice]) => [language, isVoiceIncompatibleWithTarget(voice, language)
+            ? DEFAULT_TTS_SETTINGS.voicesByLang[language] : voice])
+          .filter(([, voice]) => voice))
       };
-      if (!savedVoices && typeof prevTts.azureVoice === "string" && prevTts.azureVoice) {
+      if (!savedVoices && typeof prevTts.azureVoice === "string" && prevTts.azureVoice &&
+          !isVoiceIncompatibleWithTarget(prevTts.azureVoice, state.targetLang)) {
         voicesByLang[state.targetLang] = prevTts.azureVoice;
       }
       ttsSettings = {
@@ -1016,7 +1026,8 @@ async function init() {
           : DEFAULT_TTS_SETTINGS.geminiModel,
         azureKey: typeof prevTts.azureKey === "string" ? prevTts.azureKey : DEFAULT_TTS_SETTINGS.azureKey,
         azureRegion: typeof prevTts.azureRegion === "string" ? prevTts.azureRegion : DEFAULT_TTS_SETTINGS.azureRegion,
-        azureVoice: (typeof prevTts.azureVoice === "string" && prevTts.azureVoice) ||
+        azureVoice: (typeof prevTts.azureVoice === "string" && prevTts.azureVoice &&
+          !isVoiceIncompatibleWithTarget(prevTts.azureVoice, state.targetLang) && prevTts.azureVoice) ||
           voicesByLang[state.targetLang] || DEFAULT_TTS_SETTINGS.azureVoice,
         voicesByLang,
         overflowBehavior: ["speedup", "pause"].includes(prevTts.overflowBehavior) ? prevTts.overflowBehavior : DEFAULT_TTS_SETTINGS.overflowBehavior,

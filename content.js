@@ -1475,12 +1475,28 @@
     }
   }
 
+  function isVoiceIncompatibleWithTarget(voice, targetLang) {
+    const locale = typeof voice === "string" ? voice.match(/^([a-z]{2,3})-[A-Z]{2}-/i) : null;
+    return Boolean(locale && !/multilingual/i.test(voice) &&
+      !matchesLanguageCode(locale[1], targetLang) && !matchesLanguageCode(targetLang, locale[1]));
+  }
+
+  function defaultVoiceForTargetLang(targetLang) {
+    if (matchesLanguageCode(targetLang, "en")) return "en-US-AndrewNeural";
+    if (matchesLanguageCode(targetLang, "ar")) return "ar-SA-HamedNeural";
+    return DEFAULT_TTS_SETTINGS.azureVoice;
+  }
+
   function getActiveAzureVoice() {
     const voices = ttsSettings.voicesByLang;
     const languageVoice = voices && Object.prototype.hasOwnProperty.call(voices, settings.targetLang)
       ? voices[settings.targetLang]
       : "";
-    return ttsSettings.azureVoice || languageVoice || DEFAULT_TTS_SETTINGS.azureVoice;
+    if (ttsSettings.azureVoice && !isVoiceIncompatibleWithTarget(ttsSettings.azureVoice, settings.targetLang)) {
+      return ttsSettings.azureVoice;
+    }
+    if (languageVoice && !isVoiceIncompatibleWithTarget(languageVoice, settings.targetLang)) return languageVoice;
+    return defaultVoiceForTargetLang(settings.targetLang);
   }
 
   function makeDubCueKey(cue, cueIdx, text) {
@@ -1516,7 +1532,7 @@
         group.cueIndices.length < 3 && cue.end - group.start <= 10 + 1e-9 &&
         !endsSentence(previous.sourceText) && !endsSentence(previous.targetText) && gap < 0.4 - 1e-9;
       const breakBeforeMs = merge && gap >= 0.15 - 1e-9
-        ? Math.round(clampNumber(gap * 1000, 150, 350, 200)) : 0;
+        ? Math.round(clampNumber(gap * 1000, 150, 250, 200)) : 0;
       if (!merge) {
         group = {
           cue, cueIdx, cueIndices: [cueIdx], start: cue.start, end: cue.end,

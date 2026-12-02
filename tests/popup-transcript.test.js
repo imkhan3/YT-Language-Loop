@@ -422,6 +422,48 @@ test("initialization loads voice maps and seeds legacy voices for the stored tar
   assert.equal(fresh.stored.ttsSettings.azureVoice, "en-US-AndrewNeural");
 });
 
+test("initialization and reset correct incompatible Arabic and English voice settings", async () => {
+  const legacy = createHarness({
+    settings: { targetLang: "ar" },
+    ttsSettings: { azureVoice: "en-US-AndrewNeural" }
+  }, true);
+  await legacy.hooks.init();
+  assert.equal(legacy.element("azureVoice").value, "ar-SA-HamedNeural");
+  await legacy.element("resetBtn").dispatch("click");
+  assert.equal(legacy.stored.ttsSettings.azureVoice, "ar-SA-HamedNeural");
+  assert.equal(legacy.stored.ttsSettings.voicesByLang.ar, "ar-SA-HamedNeural");
+
+  const saved = createHarness({
+    settings: { targetLang: "ar" },
+    ttsSettings: {
+      azureVoice: "en-GB-SoniaNeural",
+      voicesByLang: { ar: "en-US-AvaNeural", en: "ar-SA-HamedNeural", fr: "en-US-AvaNeural" }
+    }
+  }, true);
+  await saved.hooks.init();
+  assert.equal(saved.element("azureVoice").value, "ar-SA-HamedNeural");
+  await saved.element("resetBtn").dispatch("click");
+  assert.equal(saved.stored.ttsSettings.voicesByLang.ar, "ar-SA-HamedNeural");
+  assert.equal(saved.stored.ttsSettings.voicesByLang.en, "en-US-AndrewNeural");
+  assert.equal("fr" in saved.stored.ttsSettings.voicesByLang, false);
+
+  saved.element("azureVoice").value = "en-US-AvaNeural";
+  await saved.element("azureVoice").dispatch("change");
+  await saved.element("resetBtn").dispatch("click");
+  assert.equal(saved.stored.ttsSettings.azureVoice, "ar-SA-HamedNeural");
+  assert.equal(saved.stored.ttsSettings.voicesByLang.ar, "ar-SA-HamedNeural");
+});
+
+test("initialization preserves compatible multilingual and custom voices", async () => {
+  for (const voice of ["en-US-AndrewMultilingualNeural", "MyCustomVoice"]) {
+    const h = createHarness({ settings: { targetLang: "ar" }, ttsSettings: { azureVoice: voice } }, true);
+    await h.hooks.init();
+    await h.element("resetBtn").dispatch("click");
+    assert.equal(h.stored.ttsSettings.azureVoice, voice);
+    assert.equal(h.stored.ttsSettings.voicesByLang.ar, voice);
+  }
+});
+
 test("swap updates languages, voice, playback labels, cache status, and transcript", async () => {
   const h = createHarness({
     settings: { targetLang: "ar", sourceLang: "en" },
