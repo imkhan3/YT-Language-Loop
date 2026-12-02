@@ -193,10 +193,22 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
           storeDubCueAudio({ key, cueIdx: index, videoId: currentVideoId, generation: dubCacheGeneration }, "", "audio/wav");
         },
         shouldPrefetchAiDub, shouldUseAiDub, ensureDubPrefetchForCurrentBlock,
-        syncDubActivation, setDubMuteActive, attachVideoListeners, stopDubPlayback,
+        syncDubActivation, syncDubPlayback, setDubMuteActive, attachVideoListeners, stopDubPlayback,
         applyPassSettings, runTransition, seekAndWait, generateBilingualCuesForDubbing,
-        buildBlocks, unlockDubAudio, findBatchSilences, splitBatchAudio,
+        buildBlocks, buildDubPhraseGroups, renderCustomSubtitle, unlockDubAudio, findBatchSilences, splitBatchAudio,
         findDubCueIndexForTime, initForCurrentVideo,
+        groups(index) { return buildDubPhraseGroups(blocks[index]); },
+        addGroupUrl(index, url) {
+          const group = buildDubPhraseGroups(blocks[currentBlockIdx])[index];
+          dubAudioUrls.set(group.key, url);
+        },
+        setSubtitleLines(target, source) {
+          hud.subtitleOverlay = { style: {} };
+          hud.subtitleTargetLine = target;
+          hud.subtitleSourceLine = source;
+        },
+        waiting() { return waitingForDubEnd; },
+        group() { return activeDubGroup; },
         queue() { return translationQueue; },
         desired() { return Array.from(dubDesiredCueKeys); },
         currentResult() { return currentPassResult; },
@@ -603,7 +615,7 @@ test("clearing during audio decoding prevents stale split clips from being cache
     { start: 0, end: 1, sourceText: "first", targetText: "one" },
     { start: 1, end: 2, sourceText: "second", targetText: "two" }
   ];
-  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" }, cues);
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key", phraseGrouping: false }, cues);
   let batchCount = 0;
   h.setRuntimeHandler(message => {
     if (message.type !== "YTLL_TTS_SYNTHESIZE_BATCH") return Promise.resolve({ ok: true });
@@ -635,7 +647,7 @@ test("prefetches the whole first block on the source pass without activating dub
   const cues = Array.from({ length: 5 }, (_, i) => ({
     start: i, end: i + 1, sourceText: `source ${i}`, targetText: `target ${i}`
   }));
-  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" }, cues);
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key", phraseGrouping: false }, cues);
   h.video.currentTime = 3.5;
   h.setRuntimeHandler(() => new Promise(() => {}));
   assert.equal(h.hooks.shouldPrefetchAiDub(), true);
@@ -1072,6 +1084,227 @@ test("auto dubbing reuses source audio when no native target track exists", asyn
   assert.equal(h.sent.filter(message => message.action === "APPLY_PASS").length, 1);
   assert.equal(h.hooks.shouldUseAiDub(), true);
   assert.equal(h.video.muted, true);
+});
+
+test("phrase groups respect punctuation, pause, size, duration, skipped cues and block boundaries", () => {
+  const h = createHarness();
+  const makeCue = (start, end, text, target = text) => ({ start, end, sourceText: text, targetText: target });
+  const cues = [
+    makeCue(0, 1, "one"), makeCue(1.15, 2, "two"), makeCue(2.39, 3, "three"),
+    makeCue(3, 4, "four?"), makeCue(4, 5, "five"),
+    makeCue(5.4, 6, "six"), makeCue(6, 7, "seven", ""),
+    makeCue(7, 8, "eight"), makeCue(8, 9, "nine")
+  ];
+  h.hooks.setup({ subtitlesPerLoop: 8 }, { phraseGrouping: true }, cues);
+  const groups = h.hooks.groups(0);
+  assert.deepEqual(Array.from(groups, group => Array.from(group.cueIndices)), [[0, 1, 2], [3], [4], [5], [7]]);
+  assert.deepEqual(Array.from(groups[0].segments, segment => segment.breakBeforeMs), [0, 150, 350]);
+  assert.deepEqual(Array.from(h.hooks.groups(1)[0].cueIndices), [8]);
+  assert.equal(h.hooks.groups(0)[0].key, groups[0].key);
+
+  for (const punctuation of [".", "?", "!", "؟"]) {
+    h.hooks.setup({}, { phraseGrouping: true }, [makeCue(0, 1, `done${punctuation}`), makeCue(1, 2, "next")]);
+    assert.equal(h.hooks.groups(0).length, 2);
+    h.hooks.setup({}, { phraseGrouping: true }, [makeCue(0, 1, "source", `target${punctuation}`), makeCue(1, 2, "next")]);
+    assert.equal(h.hooks.groups(0).length, 2);
+  }
+  h.hooks.setup({}, { phraseGrouping: true }, [makeCue(0, 5, "long"), makeCue(5, 10.01, "later")]);
+  assert.equal(h.hooks.groups(0).length, 2);
+  h.hooks.setup({}, { phraseGrouping: true }, [makeCue(0, 5, "long"), makeCue(5, 10, "later")]);
+  assert.equal(h.hooks.groups(0).length, 1);
+  h.hooks.setup({}, { phraseGrouping: false }, cues.slice(0, 3));
+  assert.equal(h.hooks.groups(0).length, 3);
+  h.hooks.setup({}, { phraseGrouping: true }, cues.slice(0, 3));
+  h.hooks.addUrl(1, "blob:override");
+  assert.deepEqual(Array.from(h.hooks.groups(0), group => Array.from(group.cueIndices)), [[0], [1], [2]]);
+});
+
+test("phrase audio plays continuously, flips subtitles, and waits only at the phrase end", async () => {
+  const h = createHarness();
+  const cues = [
+    { start: 0, end: 1, sourceText: "one", targetText: "aaa" },
+    { start: 1, end: 2, sourceText: "two", targetText: "bbb" },
+    { start: 2, end: 3, sourceText: "three", targetText: "ccc" },
+    { start: 3.6, end: 4.5, sourceText: "four", targetText: "ddd" }
+  ];
+  h.hooks.setup({ playbacks: [{ audio: "target", subtitles: "target", speed: 1 }], numPlaybacks: 1 },
+    { dubMode: "force", azureKey: "key", phraseGrouping: true }, cues);
+  h.hooks.setTickerState("video1", true, true, false, false);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.hooks.addGroupUrl(0, "blob:phrase");
+  const target = {};
+  const source = {};
+  h.hooks.setSubtitleLines(target, source);
+  h.video.paused = false;
+  h.hooks.activeAudio().duration = 2.4;
+  h.advanceTo(0.1);
+  h.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  const audio = h.hooks.activeAudio();
+  assert.equal(audio.playCount, 1);
+  assert.equal(audio.playbackRate, 1);
+  assert.deepEqual(Array.from(h.hooks.group().cueIndices), [0, 1, 2]);
+  for (const [time, audioTime, expected] of [[0.7, 0.2, "aaa"], [1.3, 1, "bbb"], [1.9, 1.9, "ccc"], [2.5, 2, "ccc"]]) {
+    h.advanceTo(time);
+    audio.currentTime = audioTime;
+    h.tick();
+    assert.equal(target.textContent, expected);
+    assert.equal(audio.playCount, 1);
+    assert.equal(audio.paused, false);
+    assert.equal(h.hooks.waiting(), false);
+    assert.equal(h.hooks.boostActive(), false);
+  }
+  h.advanceTo(2.96);
+  h.tick();
+  assert.equal(h.hooks.waiting(), true);
+  assert.equal(h.video.paused, true);
+  audio.finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.waiting(), false);
+  assert.equal(h.video.paused, false);
+  h.tick();
+  assert.equal(h.hooks.boostActive(), true);
+  h.advanceTo(3.4);
+  h.hooks.renderCustomSubtitle();
+  assert.equal(target.hidden, true);
+});
+
+test("starting inside a phrase seeks the loaded audio to a proportional offset", async () => {
+  const h = createHarness();
+  const cues = [
+    { start: 0, end: 1, sourceText: "one", targetText: "aaa" },
+    { start: 1, end: 2, sourceText: "two", targetText: "bbb" },
+    { start: 2, end: 3, sourceText: "three", targetText: "ccc" }
+  ];
+  h.hooks.setup({ playbacks: [{ audio: "target", subtitles: "target", speed: 1 }], numPlaybacks: 1 },
+    { dubMode: "force", azureKey: "key", phraseGrouping: true }, cues);
+  h.hooks.addGroupUrl(0, "blob:phrase");
+  const audio = h.hooks.activeAudio();
+  audio.duration = 6;
+  audio.load = function () { this.currentSrc = this.src; };
+  h.video.paused = false;
+  h.advanceTo(1);
+  h.hooks.syncDubPlayback(h.video);
+  assert.equal(audio.playCount, 0);
+  audio.readyState = 1;
+  for (const listener of audio.listeners.get("loadedmetadata")) listener();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(audio.currentTime, 2);
+  assert.equal(audio.playCount, 1);
+});
+
+test("ending a phrase can start the next nearby cue early", async () => {
+  const h = createHarness();
+  const cues = [
+    { start: 0, end: 1, sourceText: "one", targetText: "one" },
+    { start: 1, end: 2, sourceText: "two", targetText: "two" },
+    { start: 2, end: 3, sourceText: "three", targetText: "three" },
+    { start: 3.2, end: 4, sourceText: "four", targetText: "four" }
+  ];
+  h.hooks.setup({ playbacks: [{ audio: "target", subtitles: "target", speed: 1 }], numPlaybacks: 1 },
+    { dubMode: "force", azureKey: "key", phraseGrouping: true }, cues);
+  h.hooks.addGroupUrl(0, "blob:phrase");
+  h.hooks.addUrl(3, "blob:next");
+  h.video.paused = false;
+  h.advanceTo(0.1);
+  h.hooks.syncDubPlayback(h.video);
+  await new Promise(resolve => setImmediate(resolve));
+  const firstAudio = h.hooks.activeAudio();
+  h.advanceTo(3.13);
+  firstAudio.finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(Array.from(h.hooks.group().cueIndices), [3]);
+  assert.equal(h.hooks.activeAudio().playCount, 1);
+});
+
+test("changing phrase grouping stops playback, invalidates URLs and prefetches new groups", async () => {
+  const h = createHarness();
+  const cues = [
+    { start: 0, end: 1, sourceText: "one", targetText: "one" },
+    { start: 1, end: 2, sourceText: "two", targetText: "two" }
+  ];
+  h.hooks.setup({ playbacks: [{ audio: "target", subtitles: "target", speed: 1 }], numPlaybacks: 1 },
+    { dubMode: "force", azureKey: "key", phraseGrouping: true }, cues);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.hooks.addGroupUrl(0, "blob:phrase");
+  h.video.paused = false;
+  h.hooks.syncDubPlayback(h.video);
+  await new Promise(resolve => setImmediate(resolve));
+  const audio = h.hooks.activeAudio();
+  assert.equal(audio.paused, false);
+  h.changeTts({ dubMode: "force", azureKey: "key", phraseGrouping: false, dubVolume: 0.8 });
+  assert.equal(audio.paused, true);
+  assert.ok(h.revokedUrls.includes("blob:phrase"));
+  const batch = h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH");
+  assert.equal(batch.items.length, 2);
+  assert.equal(batch.items[0].segments[0].text, "one");
+});
+
+test("a buffering phrase remains wanted when a neighboring translation arrives", async () => {
+  const h = createHarness();
+  const cues = [
+    { start: 0, end: 1, sourceText: "one", targetText: "one" },
+    { start: 1, end: 2, sourceText: "two", targetText: "" }
+  ];
+  h.hooks.setup({ playbacks: [{ audio: "target", subtitles: "target", speed: 1 }], numPlaybacks: 1 },
+    { dubMode: "force", azureKey: "key", phraseGrouping: true }, cues);
+  let resolveFirst;
+  h.setRuntimeHandler(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"
+    ? new Promise(resolve => { if (!resolveFirst) resolveFirst = resolve; })
+    : Promise.resolve({ ok: true }));
+  h.hooks.setTickerState("video1", true, true, false, false);
+  h.hooks.ensureDubPrefetchForCurrentBlock();
+  const first = h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH").items[0];
+  h.video.paused = false;
+  h.advanceTo(0.1);
+  h.hooks.syncDubPlayback(h.video);
+  assert.equal(h.video.paused, true);
+  cues[1].targetText = "two";
+  h.hooks.ensureDubPrefetchForCurrentBlock();
+  assert.ok(h.hooks.desired().includes(first.key));
+  resolveFirst({ ok: true, cachedItems: [{ clientKey: first.key, audioBase64: "AA==", mimeType: "audio/mpeg" }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.video.paused, false);
+  assert.equal(h.hooks.activeAudio().playCount, 1);
+});
+
+test("phrase segments survive batch splitting and individual synthesis fallback", async () => {
+  const samples = new Float32Array(48000).fill(0.1);
+  samples.fill(0, 12000, 38000);
+  const decoded = {
+    sampleRate: 24000, length: samples.length, numberOfChannels: 1,
+    getChannelData() { return samples; }
+  };
+  const cues = [
+    { start: 0, end: 1, sourceText: "one", targetText: "one" },
+    { start: 1.2, end: 2, sourceText: "two", targetText: "two" },
+    { start: 2.5, end: 3, sourceText: "three", targetText: "three" }
+  ];
+  for (const canSplit of [true, false]) {
+    const h = createHarness(canSplit ? decoded : null);
+    h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key", phraseGrouping: true }, cues);
+    h.setRuntimeHandler(message => {
+      if (message.type === "YTLL_TTS_SYNTHESIZE_BATCH") {
+        return Promise.resolve({
+          ok: true, batchAudioBase64: "AA==",
+          batchedItems: message.items.map(item => ({ clientKey: item.key }))
+        });
+      }
+      if (message.type === "YTLL_TTS_SYNTHESIZE") {
+        return Promise.resolve({ ok: true, audioBase64: "AA==" });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    h.hooks.ensureDubPrefetchForCurrentBlock();
+    await new Promise(resolve => setImmediate(resolve));
+    const batch = h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH");
+    assert.equal(batch.items.length, 2);
+    assert.equal(batch.items[0].segments[1].breakBeforeMs, 200);
+    const request = h.sent.find(message => message.type ===
+      (canSplit ? "YTLL_TTS_CACHE_PUT" : "YTLL_TTS_SYNTHESIZE"));
+    assert.equal(request.segments.length, 2);
+    assert.equal(request.segments[1].breakBeforeMs, 200);
+  }
 });
 
 test("preloads the first cue if its audio arrives while seeking", async () => {

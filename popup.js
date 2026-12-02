@@ -39,6 +39,7 @@ const DEFAULT_TTS_SETTINGS = {
   azureVoice: "ar-SA-HamedNeural",
   voicesByLang: { ar: "ar-SA-HamedNeural", en: "en-US-AndrewNeural" },
   overflowBehavior: "speedup",
+  phraseGrouping: true,
   dubVolume: 1.0
 };
 
@@ -98,6 +99,7 @@ const els = {
   azureVoice: document.getElementById("azureVoice"),
   customAzureVoice: document.getElementById("customAzureVoice"),
   overflowBehavior: document.getElementById("overflowBehavior"),
+  phraseGrouping: document.getElementById("phraseGrouping"),
   testVoiceBtn: document.getElementById("testVoiceBtn"),
   clearTtsCacheBtn: document.getElementById("clearTtsCacheBtn"),
   dubVolume: document.getElementById("dubVolume"),
@@ -208,6 +210,7 @@ function updateTtsSettingsFromForm() {
     azureVoice,
     voicesByLang: { ...ttsSettings.voicesByLang, [state.targetLang]: azureVoice },
     overflowBehavior: els.overflowBehavior.value,
+    phraseGrouping: els.phraseGrouping.checked,
     dubVolume: normalizeDubVolume(Number(els.dubVolume.value))
   };
 }
@@ -232,6 +235,7 @@ function syncTtsFormFromSettings() {
   els.azureKey.value = ttsSettings.azureKey;
   els.azureRegion.value = ttsSettings.azureRegion;
   els.overflowBehavior.value = ttsSettings.overflowBehavior;
+  els.phraseGrouping.checked = ttsSettings.phraseGrouping;
   els.dubVolume.value = ttsSettings.dubVolume;
   els.dubVolumeValue.textContent = `${Math.round(ttsSettings.dubVolume * 100)}%`;
 
@@ -945,6 +949,7 @@ function bindEvents() {
   });
   els.customAzureVoice.addEventListener("change", () => saveTtsSettings());
   els.overflowBehavior.addEventListener("change", () => saveTtsSettings());
+  els.phraseGrouping.addEventListener("change", () => saveTtsSettings());
   els.dubVolume.addEventListener("input", () => {
     els.dubVolumeValue.textContent = `${Math.round(Number(els.dubVolume.value) * 100)}%`;
     saveTtsSettings(true);
@@ -1015,6 +1020,7 @@ async function init() {
           voicesByLang[state.targetLang] || DEFAULT_TTS_SETTINGS.azureVoice,
         voicesByLang,
         overflowBehavior: ["speedup", "pause"].includes(prevTts.overflowBehavior) ? prevTts.overflowBehavior : DEFAULT_TTS_SETTINGS.overflowBehavior,
+        phraseGrouping: typeof prevTts.phraseGrouping === "boolean" ? prevTts.phraseGrouping : DEFAULT_TTS_SETTINGS.phraseGrouping,
         dubVolume: normalizeDubVolume(prevTts.dubVolume)
       };
     } else {

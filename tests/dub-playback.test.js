@@ -106,6 +106,7 @@ function createHarness(cues, blockSize = 5, speed = 1, manualPreloadTimer = fals
           settings.numPlaybacks = 1;
           ttsSettings.dubMode = "force";
           ttsSettings.azureKey = "key";
+          ttsSettings.phraseGrouping = false;
           cues = newCues;
           blocks = buildBlocks(cues, size);
           currentBlockIdx = 0;

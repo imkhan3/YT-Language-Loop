@@ -612,6 +612,24 @@ test("touch fallback drags subtitles on mobile and desktop but the Loop tab stay
   assert.equal(h.storageWrites.length, writes);
 });
 
+test("translation requests carry duration and sentence continuity hints", async () => {
+  const h = createHarness();
+  let items;
+  h.setTranslate(message => {
+    items = message.items;
+    return Promise.resolve({ ok: true, translations: { 0: "one", 1: "two", 2: "three" } });
+  });
+  h.hooks.seed("video1", [
+    { start: 0, end: 0.2, sourceText: "unfinished", targetText: "" },
+    { start: 0.5, end: 1.5, sourceText: "finished.", targetText: "" },
+    { start: 1.6, end: 2.1, sourceText: "last", targetText: "" }
+  ]);
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(Array.from(items, item => [item.approxSec, item.continues]),
+    [[0.5, true], [1, false], [0.5, false]]);
+});
+
 test("captured timedtext only populates the configured source language", async () => {
   const h = createHarness();
   h.hooks.seed("video1", []);

@@ -250,6 +250,25 @@ test("single and batch SSML use the voice locale, with an Arabic fallback", () =
   }
 });
 
+test("phrase SSML keeps subtle pauses inside items and batch separators between items", () => {
+  const { hooks } = createHarness(() => { throw new Error("Unexpected network request"); });
+  const voice = "en-US-AndrewNeural";
+  const phrase = [
+    { text: "Today I want to", breakBeforeMs: 0 },
+    { text: "show you this.", breakBeforeMs: 250 }
+  ];
+  assert.match(hooks.textToSsml(phrase, voice), /Today I want to <break time="250ms"\/> show you this\./);
+  const batch = hooks.itemsToBatchSsml([phrase, "Another phrase"], voice);
+  assert.match(batch, /show you this\. <break time="1100ms"\/> Another phrase/);
+  assert.equal((batch.match(/1100ms/g) || []).length, 1);
+  assert.equal(hooks.textToInnerSsml([
+    { text: "[music]", breakBeforeMs: 250 },
+    { text: "Hello", breakBeforeMs: 250 },
+    { text: "world", breakBeforeMs: 0 }
+  ], voice), "Hello world");
+  assert.equal(hooks.textToSsml([{ text: "[music]", breakBeforeMs: 0 }], voice), "");
+});
+
 test("only non-English multilingual voices wrap Latin runs", () => {
   const { hooks } = createHarness(() => { throw new Error("Unexpected network request"); });
   assert.equal(hooks.textToInnerSsml("Hello world", "en-US-AndrewMultilingualNeural"), "Hello world");
@@ -299,6 +318,31 @@ test("single and batch Gemini prompts use the target language's style", async ()
       if (target.trim() === "en") assert.ok(!prompt.includes("Modern Standard Arabic"));
     }
   }
+});
+
+test("translation batches propagate optional pacing hints without changing unhinted prompts", async () => {
+  const prompts = [];
+  const h = createHarness(async (_url, options) => {
+    prompts.push(JSON.parse(options.body).contents[0].parts[0].text);
+    return geminiResponse('[{"id":0,"translation":"one"},{"id":1,"translation":"two"}]');
+  });
+  const result = await h.message({ type: "YTLL_TRANSLATE_BATCH", items: [
+    { index: 0, text: "first", approxSec: 1.26, continues: true },
+    { index: 1, text: "second", approxSec: -1, continues: false }
+  ] });
+  assert.equal(result.ok, true);
+  assert.match(prompts[0], /"targetSec":1\.3,"continues":true/);
+  assert.match(prompts[0], /"id":1,"text":"second"\}/);
+  assert.match(prompts[0], /roughly match its targetSec spoken duration/);
+  assert.match(prompts[0], /do not end it with a period/);
+
+  await h.hooks.requestGeminiBatchTranslation([{ text: "plain" }], "en", "ar", "key", "model");
+  assert.doesNotMatch(prompts[1], /targetSec|continues/);
+
+  await h.message({ type: "YTLL_TRANSLATE_BATCH", items: [
+    { index: 2, text: "single hinted", approxSec: 2 }
+  ] });
+  assert.match(prompts[2], /"targetSec":2/);
 });
 
 test("batch translations use one cache read and write, header auth, and parallel missing fallbacks", { timeout: 5000 }, async () => {
@@ -377,6 +421,58 @@ test("audio batches read all cache keys together", async () => {
   assert.equal(result.cachedItems.length, 2);
   assert.equal(result.cachedItems[1].clientKey, "b");
   assert.equal(h.calls.audioGetBatch, 1);
+});
+
+test("phrase synthesis and cache puts use normalized segments and distinguish pauses", async () => {
+  const requests = [];
+  const h = createHarness(async (_url, options) => {
+    requests.push(options.body);
+    return { ok: true, async arrayBuffer() { return Uint8Array.from([1, 2]).buffer; } };
+  });
+  const segments = [
+    { text: "Today I want to", breakBeforeMs: 0 },
+    { text: "show you this.", breakBeforeMs: 250 }
+  ];
+  const other = [{ text: "Another", breakBeforeMs: 0 }, { text: "phrase", breakBeforeMs: 1 }];
+  const result = await h.message({ type: "YTLL_TTS_SYNTHESIZE_BATCH", items: [
+    { key: "phrase", segments },
+    { key: "other", segments: other },
+    { key: "empty", text: "ignored", segments: [{ text: "[music]", breakBeforeMs: 0 }] }
+  ] });
+  assert.equal(result.ok, true);
+  assert.equal(result.failedItems[0].clientKey, "empty");
+  assert.equal(result.batchedItems.length, 2);
+  assert.match(requests[0], /<break time="250ms"\/>/);
+  assert.match(requests[0], /<break time="100ms"\/>/);
+  assert.equal((requests[0].match(/1100ms/g) || []).length, 1);
+  assert.equal(result.batchedItems[1].segments[1].breakBeforeMs, 100);
+
+  const put = await h.message({ type: "YTLL_TTS_CACHE_PUT", segments, audioBase64: "AQI=" });
+  assert.equal(put.ok, true);
+  const cached = await h.message({ type: "YTLL_TTS_SYNTHESIZE_BATCH", items: [
+    { key: "cached", text: "ignored", segments },
+    { key: "different", segments: [segments[0], { ...segments[1], breakBeforeMs: 999 }] }
+  ] });
+  assert.equal(cached.cachedItems[0].clientKey, "cached");
+  assert.equal(cached.cachedItems[0].cached, true);
+  assert.equal(cached.cachedItems[1].cached, false);
+  assert.match(requests[1], /<break time="400ms"\/>/);
+
+  const single = await h.message({ type: "YTLL_TTS_SYNTHESIZE", segments });
+  assert.equal(single.cached, true);
+  const normalized = await h.message({ type: "YTLL_TTS_SYNTHESIZE", segments: [
+    { text: " Today   I want to ", breakBeforeMs: -1 },
+    { text: "show you this.", breakBeforeMs: 250 }
+  ] });
+  assert.equal(normalized.cached, true);
+  const clamped = await h.message({ type: "YTLL_TTS_SYNTHESIZE", segments: [
+    segments[0], { ...segments[1], breakBeforeMs: 400 }
+  ] });
+  assert.equal(clamped.cached, true);
+  assert.equal(requests.length, 2);
+  const empty = await h.message({ type: "YTLL_TTS_SYNTHESIZE", segments: [{ text: "[music]" }] });
+  assert.equal(empty.ok, false);
+  assert.match(empty.reason, /No speakable/);
 });
 
 test("clearing audio cache prevents an earlier synthesis from repopulating it", async () => {

@@ -213,13 +213,19 @@ async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiK
 
   const payloadItems = items.map((item, idx) => ({
     id: idx,
-    text: String(item.text || "").trim()
+    text: String(item.text || "").trim(),
+    ...(Number.isFinite(item.approxSec) && item.approxSec > 0
+      ? { targetSec: Number(item.approxSec.toFixed(1)) } : {}),
+    ...(item.continues === true ? { continues: true } : {})
   }));
 
   const prompt =
     `Translate each subtitle cue in the JSON array from ${sourceLang.trim()} to ${targetLang.trim()}.\n` +
     firstContext +
     `${getTranslationStyleInstruction(targetLang)} Keep each translation aligned 1-to-1 with its id.\n` +
+    (payloadItems.some(item => "targetSec" in item || item.continues)
+      ? "Keep each translation concise and roughly match its targetSec spoken duration when provided. When continues is true, the cue continues mid-sentence into the next id—keep the phrasing connected and do not end it with a period.\n"
+      : "") +
     'Return ONLY a JSON array of objects in the form [{"id": 0, "translation": "..."}].\n\n' +
     JSON.stringify(payloadItems);
 
@@ -324,7 +330,7 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
     const text = typeof item?.text === "string" ? item.text.trim() : "";
     const prevContext = Array.isArray(item?.prevContext) ? item.prevContext : [];
     if (!Number.isInteger(index) || !text) continue;
-    validItems.push({ index, text, prevContext });
+    validItems.push({ index, text, prevContext, approxSec: item.approxSec, continues: item.continues });
   }
   const candidates = await Promise.all(validItems.map(async item => ({
     ...item,
@@ -355,7 +361,9 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
 
   const batchJob = (async () => {
     const result = await executeGeminiWithFallback(model, async selectedModel => {
-      if (uncached.length === 1) {
+      if (uncached.length === 1 &&
+          !(Number.isFinite(uncached[0].approxSec) && uncached[0].approxSec > 0) &&
+          uncached[0].continues !== true) {
         const single = uncached[0];
         return [await requestGeminiTranslation(
           single.text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, single.prevContext
@@ -404,6 +412,23 @@ function normalizeText(text) {
   return text.normalize("NFKC").replace(/\s+/g, " ").trim();
 }
 
+function normalizePhraseSegments(item) {
+  if (!Array.isArray(item?.segments) || item.segments.length === 0) return null;
+  return item.segments.map(seg => {
+    const breakMs = Number(seg?.breakBeforeMs);
+    return {
+      text: String(seg?.text || ""),
+      breakBeforeMs: Number.isFinite(breakMs) && breakMs > 0 ? Math.min(400, Math.max(100, breakMs)) : 0
+    };
+  });
+}
+
+function phraseIdentityText(text, segments) {
+  return segments
+    ? `phrase:${JSON.stringify(segments.map(seg => [normalizeText(seg.text), seg.breakBeforeMs]))}`
+    : text;
+}
+
 async function createCacheKey(voice, text) {
   const normalized = normalizeText(text);
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalized));
@@ -450,6 +475,16 @@ function getTestPhraseForVoice(voice) {
 }
 
 function textToInnerSsml(text, voice) {
+  if (Array.isArray(text)) {
+    const segments = text.map(seg => ({
+      inner: textToInnerSsml(seg.text, voice),
+      breakBeforeMs: seg.breakBeforeMs
+    })).filter(seg => seg.inner);
+    return segments.map((seg, index) =>
+      (index === 0 ? "" : seg.breakBeforeMs > 0 ? ` <break time="${seg.breakBeforeMs}ms"/> ` : " ") +
+      seg.inner
+    ).join("");
+  }
   const cleaned = cleanText(text);
   if (!/[\p{L}\p{N}]/u.test(cleaned)) return "";
 
@@ -552,13 +587,13 @@ async function getTtsSettings() {
   };
 }
 
-async function synthesizeCached(text, voice, forceRefresh) {
+async function synthesizeCached(text, voice, forceRefresh, segments = null) {
   const generation = audioCacheGeneration;
   const settings = await getTtsSettings();
   const selectedVoice = voice || settings.azureVoice;
   validateVoice(selectedVoice);
   const voiceName = selectedVoice.trim();
-  const key = await createCacheKey(voiceName, text);
+  const key = await createCacheKey(voiceName, phraseIdentityText(text, segments));
 
   if (!forceRefresh) {
     const cached = await YTLLTTSCache.get(key);
@@ -587,7 +622,7 @@ async function synthesizeCached(text, voice, forceRefresh) {
 
   const synthesis = (async () => {
     validateCredentials(settings.azureKey, settings.azureRegion, voiceName);
-    const arrayBuffer = await requestSpeech(text, settings.azureKey, settings.azureRegion, voiceName);
+    const arrayBuffer = await requestSpeech(segments || text, settings.azureKey, settings.azureRegion, voiceName);
     const mimeType = "audio/mpeg";
     if (generation === audioCacheGeneration) {
       await YTLLTTSCache.put({ key, arrayBuffer, mimeType, createdAt: Date.now() });
@@ -627,25 +662,26 @@ async function synthesizeBatchCached(items, voice) {
   for (const item of items) {
     const clientKey = item?.key;
     const text = typeof item?.text === "string" ? item.text : "";
-    if (!clientKey || !text.trim()) continue;
+    const segments = normalizePhraseSegments(item);
+    if (!clientKey || (!segments && !text.trim())) continue;
 
-    if (!textToInnerSsml(text, voiceName)) {
+    if (!textToInnerSsml(segments || text, voiceName)) {
       failedItems.push({ clientKey, reason: "No speakable letters or numbers remain after text cleaning." });
       continue;
     }
 
-    validItems.push({ clientKey, text });
+    validItems.push({ clientKey, text, segments });
   }
   const candidates = await Promise.all(validItems.map(async item => ({
     ...item,
-    cacheKey: await createCacheKey(voiceName, item.text)
+    cacheKey: await createCacheKey(voiceName, phraseIdentityText(item.text, item.segments))
   })));
   const cachedRecords = await YTLLTTSCache.getBatch(candidates.map(item => item.cacheKey));
   if (generation !== audioCacheGeneration) {
     throw new Error("Audio cache was cleared during the request.");
   }
   for (let i = 0; i < candidates.length; i++) {
-    const { clientKey, text, cacheKey } = candidates[i];
+    const { clientKey, text, segments, cacheKey } = candidates[i];
     const cached = cachedRecords[i];
     if (cached) {
       cachedItems.push({
@@ -655,7 +691,7 @@ async function synthesizeBatchCached(items, voice) {
         cached: true
       });
     } else {
-      uncachedItems.push({ clientKey, text, cacheKey });
+      uncachedItems.push({ clientKey, text, segments, cacheKey });
     }
   }
 
@@ -665,7 +701,7 @@ async function synthesizeBatchCached(items, voice) {
 
   if (uncachedItems.length === 1) {
     const single = uncachedItems[0];
-    const singleRes = await synthesizeCached(single.text, voiceName, false);
+    const singleRes = await synthesizeCached(single.text, voiceName, false, single.segments);
     cachedItems.push({
       clientKey: single.clientKey,
       audioBase64: singleRes.audioBase64,
@@ -684,13 +720,15 @@ async function synthesizeBatchCached(items, voice) {
       failedItems,
       batchAudioBase64: shared.batchAudioBase64,
       batchMimeType: shared.batchMimeType,
-      batchedItems: uncachedItems.map(i => ({ clientKey: i.clientKey, text: i.text }))
+      batchedItems: uncachedItems.map(i => ({
+        clientKey: i.clientKey, text: i.text, ...(i.segments ? { segments: i.segments } : {})
+      }))
     };
   }
 
   const batchSynthesis = (async () => {
     validateCredentials(settings.azureKey, settings.azureRegion, voiceName);
-    const ssml = itemsToBatchSsml(uncachedItems.map(i => i.text), voiceName);
+    const ssml = itemsToBatchSsml(uncachedItems.map(i => i.segments || i.text), voiceName);
     const arrayBuffer = await requestSpeechFromSsml(ssml, settings.azureKey, settings.azureRegion, voiceName);
     return {
       batchAudioBase64: toBase64(arrayBuffer),
@@ -707,7 +745,9 @@ async function synthesizeBatchCached(items, voice) {
       failedItems,
       batchAudioBase64: result.batchAudioBase64,
       batchMimeType: result.batchMimeType,
-      batchedItems: uncachedItems.map(i => ({ clientKey: i.clientKey, text: i.text }))
+      batchedItems: uncachedItems.map(i => ({
+        clientKey: i.clientKey, text: i.text, ...(i.segments ? { segments: i.segments } : {})
+      }))
     };
   } finally {
     if (inFlight.get(batchCacheIdentity) === batchSynthesis) inFlight.delete(batchCacheIdentity);
@@ -727,10 +767,11 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
       return { ok: true };
     }
     if (message.type === "YTLL_TTS_SYNTHESIZE") {
-      if (typeof message.text !== "string" || !message.text.trim()) {
+      const segments = normalizePhraseSegments(message);
+      if (!segments && (typeof message.text !== "string" || !message.text.trim())) {
         throw new Error("TTS text must not be empty.");
       }
-      return await synthesizeCached(message.text, message.voice, message.forceRefresh === true);
+      return await synthesizeCached(message.text || "", message.voice, message.forceRefresh === true, segments);
     }
     if (message.type === "YTLL_TTS_SYNTHESIZE_BATCH") {
       return await synthesizeBatchCached(message.items, message.voice);
@@ -740,10 +781,13 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
       const settings = await getTtsSettings();
       const selectedVoice = message.voice || settings.azureVoice;
       validateVoice(selectedVoice);
-      if (typeof message.text !== "string" || !message.text.trim() || typeof message.audioBase64 !== "string") {
+      const segments = normalizePhraseSegments(message);
+      if ((!segments && (typeof message.text !== "string" || !message.text.trim())) ||
+          (segments && !textToInnerSsml(segments, selectedVoice.trim())) ||
+          typeof message.audioBase64 !== "string") {
         throw new Error("Invalid TTS cache payload.");
       }
-      const key = await createCacheKey(selectedVoice.trim(), message.text);
+      const key = await createCacheKey(selectedVoice.trim(), phraseIdentityText(message.text || "", segments));
       if (generation !== audioCacheGeneration) {
         throw new Error("Audio cache was cleared during the request.");
       }

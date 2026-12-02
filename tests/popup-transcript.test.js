@@ -152,6 +152,19 @@ function descendantText(element) {
   return [element.textContent, ...element.children.flatMap(descendantText)];
 }
 
+test("phrase grouping defaults on and the popup saves and restores its choice", async () => {
+  const h = createHarness({}, true);
+  await h.hooks.init();
+  assert.equal(h.element("phraseGrouping").checked, true);
+  h.element("phraseGrouping").checked = false;
+  await h.element("phraseGrouping").dispatch("change");
+  assert.equal(h.stored.ttsSettings.phraseGrouping, false);
+
+  const restored = createHarness({ ttsSettings: h.stored.ttsSettings }, true);
+  await restored.hooks.init();
+  assert.equal(restored.element("phraseGrouping").checked, false);
+});
+
 test("tab-mode settings route transcript, retry, seek, reload and cache actions to the originating tab", async () => {
   const h = createHarness({}, true, { search: "?tabId=42" });
   h.setGetTranscript(async () => ({ ...payload(), translationError: "Test failure" }));

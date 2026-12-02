@@ -27,6 +27,7 @@
     azureRegion: "eastus",
     azureVoice: "ar-SA-HamedNeural",
     overflowBehavior: "speedup",
+    phraseGrouping: true,
     dubVolume: 1.0
   };
   const TRANSLATION_BATCH_SIZE = 25;
@@ -108,6 +109,7 @@
   let dubPrefetchRunning = 0;
   let dubPlaybackRequest = 0;
   let activeDubCueIdx = -1;
+  let activeDubGroup = null;
   let activeDubPassIdx = -1;
   let activeDubCueKey = "";
   let loadedDubCueKey = "";
@@ -1069,6 +1071,7 @@
     } catch (_) {}
     clearDubPreload();
     activeDubCueIdx = -1;
+    activeDubGroup = null;
     activeDubPassIdx = -1;
     activeDubCueKey = "";
     loadedDubCueKey = "";
@@ -1154,15 +1157,16 @@
   function getDeadAirTargetTime() {
     if (
       !shouldUseAiDub() ||
-      activeDubCueIdx < 0 ||
-      finishedDubCueKey !== activeDubCueKey ||
+      !activeDubGroup ||
+      finishedDubCueKey !== activeDubGroup.key ||
       waitingForDubEnd ||
       waitingForDubBuffer ||
       !dubAudio.paused
     ) return null;
     const block = blocks[currentBlockIdx];
     if (!block) return null;
-    const nextCue = activeDubCueIdx + 1 < block.subEndNum ? cues[activeDubCueIdx + 1] : null;
+    const nextCue = cues.slice(activeDubGroup.cueIndices[activeDubGroup.cueIndices.length - 1] + 1, block.subEndNum)
+      .find(cue => cueTargetText(cue) && !cueNeedsGeneratedTranslation(cue));
     const video = getVideoElement();
     const blockEnd = getEffectiveBlockEnd(block, video);
     return nextCue ? Math.min(nextCue.start, blockEnd) : blockEnd;
@@ -1408,6 +1412,10 @@
             batchItems.push({
               index: cueIndex,
               text,
+              approxSec: Math.max(0.5, cue.end - cue.start),
+              continues: cueIndex < cueList.length - 1 &&
+                !/[.!?。！？۔؟]["'”’)\]]*$/.test(text) &&
+                cueList[cueIndex + 1].start - cue.end < 0.4,
               prevContext: cueList
                 .slice(Math.max(0, cueIndex - 2), cueIndex)
                 .map(previous => typeof previous.sourceText === "string" ? previous.sourceText.trim() : "")
@@ -1477,6 +1485,83 @@
 
   function makeDubCueKey(cue, cueIdx, text) {
     return `${currentVideoId}::${getActiveAzureVoice()}::${cueIdx}::${cue.start}::${text}`;
+  }
+
+  function buildDubPhraseGroups(block) {
+    if (!block) return [];
+    const groups = [];
+    let group = null;
+    const endsSentence = text => /[.!?。！？۔؟]["'”’)\]]*$/.test(String(text || "").trim());
+    for (let cueIdx = block.subStartNum - 1; cueIdx < block.subEndNum; cueIdx++) {
+      if (activeDubGroup && activeDubPassIdx === currentPassIdx &&
+          cueIdx === activeDubGroup.cueIndices[0] &&
+          activeDubGroup.cueIndices[activeDubGroup.cueIndices.length - 1] < block.subEndNum) {
+        groups.push(activeDubGroup);
+        cueIdx = activeDubGroup.cueIndices[activeDubGroup.cueIndices.length - 1];
+        group = null;
+        continue;
+      }
+      const cue = cues[cueIdx];
+      const text = cueTargetText(cue);
+      if (!cue || !text || cueNeedsGeneratedTranslation(cue)) {
+        group = null;
+        continue;
+      }
+      const singleKey = makeDubCueKey(cue, cueIdx, text);
+      const previousIdx = group?.cueIndices[group.cueIndices.length - 1];
+      const previous = cues[previousIdx];
+      const gap = previous ? cue.start - previous.end : 0;
+      const merge = ttsSettings.phraseGrouping && group && previousIdx === cueIdx - 1 &&
+        !dubAudioUrls.has(singleKey) && !group.hasCachedSingle &&
+        group.cueIndices.length < 3 && cue.end - group.start <= 10 + 1e-9 &&
+        !endsSentence(previous.sourceText) && !endsSentence(previous.targetText) && gap < 0.4 - 1e-9;
+      const breakBeforeMs = merge && gap >= 0.15 - 1e-9
+        ? Math.round(clampNumber(gap * 1000, 150, 350, 200)) : 0;
+      if (!merge) {
+        group = {
+          cue, cueIdx, cueIndices: [cueIdx], start: cue.start, end: cue.end,
+          segments: [{ text, breakBeforeMs: 0 }], text,
+          hasCachedSingle: dubAudioUrls.has(singleKey), key: singleKey
+        };
+        groups.push(group);
+      } else {
+        group.cueIndices.push(cueIdx);
+        group.end = cue.end;
+        group.segments.push({ text, breakBeforeMs });
+        group.text += ` ${text}`;
+        group.key = `${currentVideoId}::${getActiveAzureVoice()}::phrase::${group.cueIndices.join(",")}::${group.start}::${JSON.stringify(group.segments)}`;
+      }
+    }
+    return groups;
+  }
+
+  function phraseSegmentWeights(group) {
+    // Approximate pause duration in character-time units, shared by seeking and subtitle timing.
+    return group.segments.map((segment, index) => ({
+      text: Math.max(1, segment.text.length),
+      pause: index === 0 ? 0 : segment.breakBeforeMs * 0.012
+    }));
+  }
+
+  function phraseCueAtAudioTime(group, audio) {
+    const weights = phraseSegmentWeights(group);
+    const total = weights.reduce((sum, weight) => sum + weight.text + weight.pause, 0);
+    let position = clampNumber(audio.currentTime / audio.duration, 0, 1, 0) * total;
+    for (let i = 0; i < weights.length; i++) {
+      position -= weights[i].pause + weights[i].text;
+      if (position < 0) return group.cueIndices[i];
+    }
+    return group.cueIndices[group.cueIndices.length - 1];
+  }
+
+  function phraseAudioOffset(group, cueIdx, videoTime, duration) {
+    const weights = phraseSegmentWeights(group);
+    const total = weights.reduce((sum, weight) => sum + weight.text + weight.pause, 0);
+    const index = group.cueIndices.indexOf(cueIdx);
+    const cue = cues[cueIdx];
+    const fraction = clampNumber((videoTime - cue.start) / (cue.end - cue.start), 0, 1, 0);
+    const before = weights.slice(0, index).reduce((sum, weight) => sum + weight.text + weight.pause, 0);
+    return duration * (before + weights[index].pause + weights[index].text * fraction) / total;
   }
 
   function audioBase64ToBlob(audioBase64, mimeType) {
@@ -1634,7 +1719,7 @@
     if (previousUrl) URL.revokeObjectURL(previousUrl);
     dubAudioUrls.set(entry.key, url);
     if (entry.key === activeDubCueKey && waitingForDubBuffer) {
-      startDubCue(cues[entry.cueIdx], entry.key, getVideoElement());
+      startDubCue(cues[activeDubCueIdx], entry.key, getVideoElement());
     } else if (transitionInProgress && entry.cueIdx === blocks[currentBlockIdx]?.subStartNum - 1 &&
         getPassConfig(currentPassIdx).audioMode === "target" && shouldPrefetchAiDub()) {
       preloadNextDubCue(entry.cueIdx - 1);
@@ -1647,6 +1732,7 @@
     const result = await browser.runtime.sendMessage({
       type: "YTLL_TTS_SYNTHESIZE",
       text: entry.text,
+      segments: entry.segments,
       voice: getActiveAzureVoice()
     });
     if (!result?.ok || !result.audioBase64) {
@@ -1662,7 +1748,7 @@
     try {
       const result = await browser.runtime.sendMessage({
         type: "YTLL_TTS_SYNTHESIZE_BATCH",
-        items: activeEntries.map(entry => ({ key: entry.key, text: entry.text })),
+        items: activeEntries.map(entry => ({ key: entry.key, text: entry.text, segments: entry.segments })),
         voice: getActiveAzureVoice()
       });
       if (!result?.ok) throw new Error(result?.reason || "Could not synthesize these cues.");
@@ -1697,6 +1783,7 @@
           browser.runtime.sendMessage({
             type: "YTLL_TTS_CACHE_PUT",
             text: entry.text,
+            segments: entry.segments,
             audioBase64,
             mimeType: "audio/wav",
             voice: getActiveAzureVoice()
@@ -1801,10 +1888,8 @@
         ) {
           cuesNeedingTranslation.push(cue);
         }
-        const text = cueTargetText(cue);
-        if (!text) continue;
-        entries.push({ cue, cueIdx, text, key: makeDubCueKey(cue, cueIdx, text) });
       }
+      entries.push(...buildDubPhraseGroups(block));
     }
     if (cuesNeedingTranslation.length > 0) {
       generateBilingualCuesForDubbing(cuesNeedingTranslation);
@@ -1816,12 +1901,7 @@
       ...keepKeys, activeDubCueKey, loadedDubCueKey, startingDubCueKey, preloadedDubCueKey
     ]);
     for (const block of blocks.slice(Math.max(0, currentBlockIdx - 1), currentBlockIdx)) {
-      for (let cueIdx = block.subStartNum - 1; cueIdx < block.subEndNum; cueIdx++) {
-        const cue = cues[cueIdx];
-        if (!cue) continue;
-        const text = cueTargetText(cue);
-        if (text) retainedKeys.add(makeDubCueKey(cue, cueIdx, text));
-      }
+      for (const group of buildDubPhraseGroups(block)) retainedKeys.add(group.key);
     }
     for (const [key, url] of dubAudioUrls) {
       if (!retainedKeys.has(key)) {
@@ -1852,11 +1932,10 @@
   function preloadNextDubCue(fromCueIdx) {
     const lastBlock = blocks[Math.min(currentBlockIdx + 1, blocks.length - 1)];
     if (!lastBlock || fromCueIdx < -1) return;
-    for (let cueIdx = fromCueIdx + 1; cueIdx < lastBlock.subEndNum; cueIdx++) {
-      const cue = cues[cueIdx];
-      const text = cueTargetText(cue);
-      if (!text) continue;
-      const key = makeDubCueKey(cue, cueIdx, text);
+    const groups = blocks.slice(currentBlockIdx, currentBlockIdx + 2).flatMap(buildDubPhraseGroups);
+    for (const group of groups) {
+      if (group.cueIdx <= fromCueIdx) continue;
+      const key = group.key;
       const url = dubAudioUrls.get(key);
       if (!url || key === loadedDubCueKey) continue;
       if (key === preloadedDubCueKey && preloadAudio.src === url) return;
@@ -2001,24 +2080,26 @@
         return;
       }
 
-      const passSpeed = computePassSpeed(currentPassIdx);
-      const isLastCueInLastBlock = activeDubCueIdx === cues.length - 1 && currentBlockIdx === blocks.length - 1;
-      let cueEnd = cue.end;
-      if (isLastCueInLastBlock) {
-        const blk = blocks[currentBlockIdx];
-        const blockEnd = getEffectiveBlockEnd(blk, video);
-        cueEnd = Math.min(cueEnd, blockEnd);
-      }
-      const availableVideoSec = Math.max(0, cueEnd - Math.max(cue.start, video.currentTime)) / passSpeed;
       const audio = dubAudio;
+      const group = activeDubGroup;
+      const passSpeed = computePassSpeed(currentPassIdx);
+      const block = blocks[currentBlockIdx];
+      const lastInBlock = group && group.cueIndices[group.cueIndices.length - 1] === block.subEndNum - 1;
+      const cueEnd = lastInBlock ? Math.min(group.end, getEffectiveBlockEnd(block, video)) : (group?.end ?? cue.end);
+      const availableVideoSec = Math.max(0, cueEnd - Math.max(cue.start, video.currentTime)) / passSpeed;
+      if (group && group.cueIndices.length > 1 && activeDubCueIdx !== group.cueIndices[0] &&
+          Number.isFinite(audio.duration) && audio.duration > 0) {
+        audio.currentTime = phraseAudioOffset(group, activeDubCueIdx, video.currentTime, audio.duration);
+      }
+      const remainingAudioSec = Math.max(0, audio.duration - audio.currentTime);
       let playbackRate = passSpeed;
       if (
         ttsSettings.overflowBehavior === "speedup" &&
         availableVideoSec > 0 &&
-        audio.duration / passSpeed > availableVideoSec
+        remainingAudioSec / passSpeed > availableVideoSec
       ) {
         playbackRate = Math.min(
-          audio.duration / availableVideoSec,
+          remainingAudioSec / availableVideoSec,
           passSpeed * 1.45,
           2.0
         );
@@ -2036,7 +2117,7 @@
       dubAudioUnlocked = true;
       dubAudioPlayBlocked = false;
       if (dubFeedbackIsError) clearDubFeedback();
-      preloadNextDubCue(activeDubCueIdx);
+      preloadNextDubCue(group ? group.cueIndices[group.cueIndices.length - 1] : activeDubCueIdx);
       if (waitingForDubBuffer) {
         waitingForDubBuffer = false;
         syncLoopTickerState();
@@ -2088,11 +2169,14 @@
       if (activeCue && activeDubCueKey && timeSec < activeCue.start && timeSec >= activeCue.start - 0.08) {
         return activeDubCueIdx;
       }
-      const nextIdx = activeDubCueIdx + 1;
+      const lastIdx = activeDubGroup
+        ? activeDubGroup.cueIndices[activeDubGroup.cueIndices.length - 1] : activeDubCueIdx;
+      const lastCue = cues[lastIdx];
+      const nextIdx = lastIdx + 1;
       const nextCue = nextIdx < block.subEndNum ? cues[nextIdx] : null;
       if (
-        nextCue && activeCue && finishedDubCueKey && finishedDubCueKey === activeDubCueKey &&
-        nextCue.start - activeCue.end <= 0.25 &&
+        nextCue && lastCue && finishedDubCueKey && finishedDubCueKey === activeDubCueKey &&
+        nextCue.start - lastCue.end <= 0.25 &&
         timeSec >= nextCue.start - 0.08 && timeSec < nextCue.end
       ) {
         return nextIdx;
@@ -2120,11 +2204,17 @@
     }
     const text = cueTargetText(cue);
     if (!text) return;
-    const key = makeDubCueKey(cue, cueIdx, text);
+    const group = activeDubGroup && activeDubPassIdx === currentPassIdx &&
+      activeDubGroup.cueIndices.includes(cueIdx)
+      ? activeDubGroup
+      : buildDubPhraseGroups(blocks[currentBlockIdx]).find(item => item.cueIndices.includes(cueIdx));
+    if (!group) return;
+    const key = group.key;
 
-    if (cueIdx !== activeDubCueIdx || currentPassIdx !== activeDubPassIdx) {
+    if (key !== activeDubCueKey || currentPassIdx !== activeDubPassIdx) {
       if (!dubAudio.paused && !dubAudio.ended && loadedDubCueKey) return;
       activeDubCueIdx = cueIdx;
+      activeDubGroup = group;
       activeDubPassIdx = currentPassIdx;
       activeDubCueKey = key;
       loadedDubCueKey = "";
@@ -2208,7 +2298,8 @@
       syncLoopTickerState();
       const video = getVideoElement();
       if (video) {
-        const nextIdx = activeDubCueIdx + 1;
+        const nextIdx = activeDubGroup
+          ? activeDubGroup.cueIndices[activeDubGroup.cueIndices.length - 1] + 1 : activeDubCueIdx + 1;
         const nextCue = nextIdx < (blocks[currentBlockIdx]?.subEndNum || 0) ? cues[nextIdx] : null;
         const syncNext = nextCue && Math.abs(nextCue.start - video.currentTime) <= 0.15;
         const requestId = dubPlaybackRequest;
@@ -2603,7 +2694,11 @@
       return;
     }
 
-    const cueIdx = findCueIndexForTime(video.currentTime);
+    let cueIdx = findCueIndexForTime(video.currentTime);
+    if (shouldUseAiDub() && activeDubGroup?.cueIndices.length > 1 &&
+        !dubAudio.paused && !dubAudio.ended && Number.isFinite(dubAudio.duration) && dubAudio.duration > 0) {
+      cueIdx = phraseCueAtAudioTime(activeDubGroup, dubAudio);
+    }
     const segment = cueIdx >= 0 ? cues[cueIdx] : null;
     const targetText =
       segment && (subMode === "target" || subMode === "both") ? segment.targetText : "";
@@ -3277,7 +3372,7 @@
       !dubAudio.ended;
     
     if (dubStillSpeaking) {
-      const checkThreshold = isEnded ? blockEnd : Math.min(cues[activeDubCueIdx]?.end - 0.05, blockEnd - 0.05);
+      const checkThreshold = isEnded ? blockEnd : Math.min((activeDubGroup?.end ?? cues[activeDubCueIdx]?.end) - 0.05, blockEnd - 0.05);
       if (isEnded || nowTime >= checkThreshold) {
         const totalPasses = settings.numPlaybacks || 1;
         if (currentPassIdx < totalPasses - 1) {
@@ -3399,7 +3494,7 @@
         !dubAudio.paused &&
         !dubAudio.ended;
       if (dubStillSpeaking) {
-        const cueEndThreshold = cues[activeDubCueIdx]?.end - 0.05;
+        const cueEndThreshold = (activeDubGroup?.end ?? cues[activeDubCueIdx]?.end) - 0.05;
         if (nowTime >= endThreshold) {
           const totalPasses = settings.numPlaybacks || 1;
           if (currentPassIdx < totalPasses - 1) {
@@ -3703,6 +3798,9 @@
       overflowBehavior: ["speedup", "pause"].includes(stored.overflowBehavior)
         ? stored.overflowBehavior
         : DEFAULT_TTS_SETTINGS.overflowBehavior,
+      phraseGrouping: typeof stored.phraseGrouping === "boolean"
+        ? stored.phraseGrouping
+        : DEFAULT_TTS_SETTINGS.phraseGrouping,
       dubVolume: typeof stored.dubVolume === "number" && Number.isFinite(stored.dubVolume)
         ? clampNumber(stored.dubVolume, 0.5, 1.5, DEFAULT_TTS_SETTINGS.dubVolume)
         : DEFAULT_TTS_SETTINGS.dubVolume
@@ -3903,7 +4001,9 @@
       
       // Check if only dubVolume and/or overflowBehavior changed
       const onlySafeSettingsChanged = 
-        previousTts.voice === newTtsSettings.voice &&
+        previousTts.azureVoice === newTtsSettings.azureVoice &&
+        JSON.stringify(previousTts.voicesByLang) === JSON.stringify(newTtsSettings.voicesByLang) &&
+        previousTts.phraseGrouping === newTtsSettings.phraseGrouping &&
         previousTts.azureKey === newTtsSettings.azureKey &&
         previousTts.azureRegion === newTtsSettings.azureRegion &&
         previousTts.dubMode === newTtsSettings.dubMode &&
@@ -3934,8 +4034,9 @@
         notifyTranscriptUpdated();
       }
       lastMissingKeyNotice = "";
-      stopDubPlayback();
-      if (previousVoice !== getActiveAzureVoice()) clearDubAudioUrls();
+      const groupingChanged = previousTts.phraseGrouping !== ttsSettings.phraseGrouping;
+      stopDubPlayback(groupingChanged);
+      if (previousVoice !== getActiveAzureVoice() || groupingChanged) clearDubAudioUrls();
       if (dubFeedbackIsError && (previousVoice !== getActiveAzureVoice() ||
           previousTts.azureKey !== ttsSettings.azureKey || previousTts.azureRegion !== ttsSettings.azureRegion ||
           previousTts.dubMode !== ttsSettings.dubMode)) {
