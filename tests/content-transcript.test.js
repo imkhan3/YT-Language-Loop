@@ -79,6 +79,7 @@ function createHarness(options = {}) {
   let storageListener;
   let translate = async () => ({ ok: true, translations: {} });
   let pageResult;
+  let capabilities = async () => ({ audioTrackCount: 1, hasTargetAudio: false });
   let fetchCaptions;
   let cachedVideo;
   let windowMessageListener;
@@ -110,7 +111,12 @@ function createHarness(options = {}) {
     matchMedia() { return { matches: mobile }; },
     postMessage(message) {
       pageRequests.push(message);
-      if (message.action === "FETCH_SOURCE_EVENTS" && fetchCaptions) {
+      if (message.action === "GET_CAPABILITIES") {
+        Promise.resolve(capabilities(message.payload)).then(result => windowMessageListener({
+          source: window,
+          data: { source: "yt-lang-loop-page", id: message.id, result }
+        }));
+      } else if (message.action === "FETCH_SOURCE_EVENTS" && fetchCaptions) {
         Promise.resolve(fetchCaptions(message.payload.langCode)).then(result => windowMessageListener({
           source: window,
           data: { source: "yt-lang-loop-page", id: message.id, result }
@@ -218,6 +224,8 @@ function createHarness(options = {}) {
       globalThis.testHooks = {
         seed(videoId, newCues, blockSize = 5) {
           currentVideoId = videoId;
+          verifiedCaps = ${options.unresolvedCaps ? "null" : `{ videoId, sourceLang: settings.sourceLang, targetLang: settings.targetLang,
+            caps: { audioTrackCount: 1, hasTargetAudio: false } }`};
           cues = newCues;
           settings.enabled = false;
           settings.subtitlesPerLoop = blockSize;
@@ -299,6 +307,7 @@ function createHarness(options = {}) {
       } });
     },
     setTranslate(fn) { translate = fn; },
+    setCapabilities(fn) { capabilities = fn; },
     setOpenSettings(fn) { openSettings = fn; },
     setStorageError(error) { storageError = error; },
     setPageResult(result) { pageResult = result; },
@@ -630,6 +639,41 @@ test("translation requests carry duration and sentence continuity hints", async 
     [[0.5, true], [1, false], [0.5, false]]);
 });
 
+test("translation waits for capabilities in auto and off modes, but force bypasses them", async () => {
+  for (const mode of ["auto", "off"]) {
+    for (const hasTargetAudio of [true, false]) {
+      const h = createHarness({ unresolvedCaps: true });
+      let finish;
+      let requests = 0;
+      h.setCapabilities(() => new Promise(resolve => { finish = resolve; }));
+      h.setTranslate(() => {
+        requests++;
+        return Promise.resolve({ ok: true, translations: { 0: "translated" } });
+      });
+      h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "hello", targetText: "" }]);
+      h.changeTts({ dubMode: mode, geminiApiKey: "test-key" });
+      h.hooks.enableTranslation();
+      assert.equal(requests, 0);
+      assert.equal(h.pageRequests.filter(request => request.action === "GET_CAPABILITIES").length, 1);
+      finish({ audioTrackCount: 2, hasTargetAudio });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(requests, hasTargetAudio ? 0 : 1);
+      if (hasTargetAudio) {
+        h.changeTts({ dubMode: "force", geminiApiKey: "test-key" });
+        assert.equal(requests, 1);
+      }
+    }
+  }
+  const h = createHarness({ unresolvedCaps: true });
+  let requests = 0;
+  h.setTranslate(() => { requests++; return new Promise(() => {}); });
+  h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "hello", targetText: "" }]);
+  h.hooks.setDubEnabled();
+  h.hooks.enableTranslation();
+  assert.equal(requests, 1);
+  assert.equal(h.pageRequests.some(request => request.action === "GET_CAPABILITIES"), false);
+});
+
 test("captured timedtext only populates the configured source language", async () => {
   const h = createHarness();
   h.hooks.seed("video1", []);
@@ -696,6 +740,7 @@ test("disabled initialization and block rebuild do not start translation or capt
   assert.equal(translations, 0);
   assert.equal(h.pageRequests.some(request => request.action === "GENERATE_BILINGUAL_SRT"), false);
   h.changeSettings({ enabled: true, sourceLang: "en", targetLang: "ar" });
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(translations, 1);
 
   const noKey = createHarness();

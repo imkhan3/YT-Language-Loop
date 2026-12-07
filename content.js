@@ -93,6 +93,10 @@
   let dubMutedVideo = null;
   let currentPassResult = null;
   let lastKnownCaps = null;
+  let verifiedCaps = null;
+  let capsRequest = null;
+  let capsRetryAfter = 0;
+  let pendingGeneratedCaptions = false;
   let lastAppliedPassConfig = null;
   let lastAppliedPassResult = null;
   let lastPlayerAudio = null;
@@ -749,39 +753,23 @@
 
   function ensureAudioGainNode(audio) {
     if (dubGainNodes.has(audio)) {
-      const { context, gainNode } = dubGainNodes.get(audio);
-      if (context && typeof context.resume === "function") {
-        try {
-          context.resume();
-        } catch (err) {
-          // Context may not be resumable; continue anyway
-        }
-      }
+      const { gainNode } = dubGainNodes.get(audio);
       return gainNode;
     }
 
-    if (!warmAudioContext || typeof warmAudioContext.createMediaElementSource !== "function" ||
+    if (!warmAudioContext || warmAudioContext.state !== "running" ||
+        typeof warmAudioContext.createMediaElementSource !== "function" ||
         typeof warmAudioContext.createGain !== "function") {
       return null;
     }
 
     try {
       const context = warmAudioContext;
-      const source = context.createMediaElementSource(audio);
       const gainNode = context.createGain();
+      const source = context.createMediaElementSource(audio);
       source.connect(gainNode);
       gainNode.connect(context.destination);
-      
       dubGainNodes.set(audio, { context, gainNode });
-      
-      if (typeof context.resume === "function") {
-        try {
-          context.resume();
-        } catch (err) {
-          // Ignore context resume errors
-        }
-      }
-      
       return gainNode;
     } catch (err) {
       console.warn("[YT Lang Loop] Could not create audio gain node:", err);
@@ -793,12 +781,13 @@
     const scale = clampNumber(Number(ttsSettings.dubVolume), 0.5, 1.5, 1.0);
     const baseVol = clampNumber(Number(video?.volume), 0, 1, 1);
 
-    if (dubGainNodes.has(audio) || scale > 1) {
+    const mobile = isMobileLayout();
+    if (dubGainNodes.has(audio) || scale > 1 || mobile) {
       try {
         const gainNode = ensureAudioGainNode(audio);
         if (gainNode) {
-          audio.volume = baseVol;
-          gainNode.gain.value = scale;
+          audio.volume = mobile ? 1 : baseVol;
+          gainNode.gain.value = mobile ? baseVol * scale : scale;
           return;
         }
       } catch (err) {
@@ -958,6 +947,8 @@
         Promise.resolve(context.resume()).then(() => {
           if (context === warmAudioContext && !warmAudioRequested && context.state !== "closed") {
             suspendAudioContext(context);
+          } else if (context === warmAudioContext && context.state === "running") {
+            applyDubAudioVolume(dubAudio, getVideoElement());
           }
         }).catch(error => {
           console.warn("[YT Lang Loop] Could not resume the audio pipeline:", error);
@@ -1017,9 +1008,8 @@
         }
       }
       audio.muted = previousMuted;
-      audio.volume = requestId === dubPlaybackRequest
-        ? previousVolume
-        : (getVideoElement()?.volume ?? previousVolume);
+      if (requestId === dubPlaybackRequest) audio.volume = previousVolume;
+      else applyDubAudioVolume(audio, getVideoElement());
       if (unlocked) {
         const wasBlocked = dubAudioPlayBlocked;
         dubAudioUnlocked = true;
@@ -1144,9 +1134,9 @@
     ) {
       return false;
     }
-    const noNativeTargetAudio = Boolean(passResult) &&
-      (!passResult?.audioRes?.ok || passResult?.caps?.audioTrackCount <= 1 ||
-        (passResult?.caps && !passResult.caps.hasTargetAudio));
+    const caps = resolvedAiCapabilities();
+    const noNativeTargetAudio = Boolean(passResult && caps) &&
+      !(caps.audioTrackCount > 1 && caps.hasTargetAudio);
     return ttsSettings.dubMode === "force" || noNativeTargetAudio;
   }
 
@@ -1208,6 +1198,68 @@
     );
   }
 
+  function resolvedAiCapabilities() {
+    if (verifiedCaps?.videoId === currentVideoId &&
+        verifiedCaps.sourceLang === settings.sourceLang &&
+        verifiedCaps.targetLang === settings.targetLang) return verifiedCaps.caps;
+    const caps = lastKnownCaps?.videoId === currentVideoId ? lastKnownCaps.caps : null;
+    return caps?.audioTrackCount > 1 ? caps : null;
+  }
+
+  function requestAiCapabilities() {
+    if (!currentVideoId || capsRequest || Date.now() < capsRetryAfter) return;
+    const videoId = currentVideoId;
+    const { sourceLang, targetLang } = settings;
+    const request = sendToPage("GET_CAPABILITIES", { sourceLang, targetLang });
+    capsRequest = request;
+    request.then(caps => {
+      if (capsRequest !== request) return;
+      capsRequest = null;
+      if (videoId !== currentVideoId || sourceLang !== settings.sourceLang ||
+          targetLang !== settings.targetLang) {
+        requestAiCapabilities();
+        return;
+      }
+      if (!Number.isInteger(caps?.audioTrackCount) || caps.audioTrackCount < 1 ||
+          typeof caps.hasTargetAudio !== "boolean") {
+        console.warn("[YT Lang Loop] Could not resolve audio capabilities:", caps?.reason || "Audio tracks unavailable");
+        capsRetryAfter = Date.now() + 3000;
+        setTimeout(() => {
+          if (videoId === currentVideoId && settings.enabled) {
+            scheduleTranslationBatches();
+            ensureDubPrefetchForCurrentBlock();
+            if (pendingGeneratedCaptions) generateBilingualCuesForDubbing(cues);
+          }
+        }, 3000);
+        return;
+      }
+      capsRetryAfter = 0;
+      const currentCaps = lastKnownCaps?.videoId === videoId ? lastKnownCaps.caps : null;
+      if (currentCaps?.audioTrackCount > 1 && caps.audioTrackCount <= 1) caps = currentCaps;
+      verifiedCaps = { videoId, sourceLang, targetLang, caps };
+      lastKnownCaps = { videoId, caps };
+      lastAppliedPassConfig = null;
+      if (currentPassResult) currentPassResult = { ...currentPassResult, caps };
+      syncDubActivation(currentPassResult);
+      scheduleTranslationBatches();
+      ensureDubPrefetchForCurrentBlock();
+      if (pendingGeneratedCaptions) {
+        pendingGeneratedCaptions = false;
+        generateBilingualCuesForDubbing(cues);
+      }
+    });
+  }
+
+  function aiWorkAllowed() {
+    if (ttsSettings.dubMode === "force") return true;
+    const caps = resolvedAiCapabilities();
+    if (!caps) {
+      requestAiCapabilities();
+      return false;
+    }
+    return !(caps.audioTrackCount > 1 && caps.hasTargetAudio);
+  }
+
   function shouldPrefetchAiDub(passResult = currentPassResult) {
     if (
       !settings.enabled ||
@@ -1217,10 +1269,7 @@
       !(settings.playbacks || []).slice(0, settings.numPlaybacks || 1)
         .some(pass => pass.audio === "target")
     ) return false;
-    if (ttsSettings.dubMode === "force") return true;
-    const caps = passResult?.caps ||
-      (lastKnownCaps?.videoId === currentVideoId ? lastKnownCaps.caps : null);
-    return !(caps?.audioTrackCount > 1 && caps?.hasTargetAudio);
+    return aiWorkAllowed();
   }
 
   function syncDubActivation(passResult, userMutedOverride = null) {
@@ -1264,6 +1313,10 @@
 
   async function generateBilingualCuesForDubbing(cuesToCheck) {
     if (!settings.enabled || usingSrt || !currentVideoId || !cuesToCheck.some(cueNeedsGeneratedTranslation)) return;
+    if (!aiWorkAllowed()) {
+      if (!resolvedAiCapabilities()) pendingGeneratedCaptions = true;
+      return;
+    }
 
     if (ttsSettings.geminiApiKey.trim()) {
       scheduleTranslationBatches();
@@ -1348,6 +1401,7 @@
     ) {
       return;
     }
+    if (!aiWorkAllowed()) return;
 
     const currentBlock = blocks[currentBlockIdx];
     if (!currentBlock) return;
@@ -1391,6 +1445,10 @@
     translationRunning = true;
     try {
       while (translationQueue.length > 0) {
+        if (!aiWorkAllowed()) {
+          translationQueue = [];
+          break;
+        }
         const batch = translationQueue.shift();
         if (translationInFlight.has(batch.id)) continue;
         if (translationFailedBatches.has(batch.id)) continue;
@@ -2121,6 +2179,7 @@
         );
       }
       audio.playbackRate = playbackRate;
+      keepAudioPipelineWarm();
       applyDubAudioVolume(audio, video);
       finishedDubCueKey = "";
       loadedDubCueKey = key;
@@ -2261,6 +2320,8 @@
       ) {
         const audio = dubAudio;
         const requestId = dubPlaybackRequest;
+        keepAudioPipelineWarm();
+        applyDubAudioVolume(audio, video);
         Promise.resolve(audio.play?.()).then(() => {
           if (requestId !== dubPlaybackRequest || audio !== dubAudio || loadedDubCueKey !== key) return;
           dubAudioUnlocked = true;
@@ -2355,7 +2416,7 @@
     const customOverlay = hasCustomOverlaySubs();
     const subMode = cfg.subMode === "both" && !customOverlay ? "target" : cfg.subMode;
     const subLang = subMode === "source" ? settings.sourceLang : settings.targetLang;
-    const caps = lastKnownCaps?.videoId === currentVideoId ? lastKnownCaps.caps : null;
+    const caps = resolvedAiCapabilities();
     const aiDubAudio = willAiDubHandlePass(passIdx, caps);
     if (!dubMuteActive && !transitionMutingVideo && userMutedOverride === null) {
       videoMutedBeforeDub = video.muted;
@@ -2415,6 +2476,14 @@
       if (passConfig.videoId === currentVideoId) lastPlayerAudio = null;
       return res;
     }
+    if (res?.caps?.audioTrackCount > 1) {
+      verifiedCaps = {
+        videoId: currentVideoId, sourceLang: settings.sourceLang,
+        targetLang: settings.targetLang, caps: res.caps
+      };
+    } else if (res?.caps && resolvedAiCapabilities()) {
+      res = { ...res, caps: resolvedAiCapabilities() };
+    }
     currentPassResult = res;
     if (res?.caps) {
       lastKnownCaps = { videoId: currentVideoId, caps: res.caps };
@@ -2422,15 +2491,15 @@
         lastPlayerAudio = { videoId: currentVideoId, audioLang: passConfig.audioLang };
       }
       const audioReason = res.audioRes?.reason || "";
-      const stableAudioResult = res.audioRes?.ok ||
-        audioReason === "No alternate audio tracks on this video" ||
-        audioReason.startsWith("No audio track found for ");
+      const stableAudioResult = res.caps.audioTrackCount > 1 &&
+        (res.audioRes?.ok || audioReason.startsWith("No audio track found for "));
       if (revision === passConfigRevision && stableAudioResult && res.subRes?.ok) {
         lastAppliedPassConfig = passConfig;
         lastAppliedPassResult = res;
       }
     }
     syncDubActivation(res, userMutedOverride);
+    scheduleTranslationBatches();
     updateHud(res?.caps, res?.audioRes, res?.subRes);
     return res;
   }
@@ -3654,6 +3723,10 @@
       videoMetadata = { title: "", channel: "" };
       currentPassResult = null;
       lastKnownCaps = null;
+      verifiedCaps = null;
+      capsRequest = null;
+      capsRetryAfter = 0;
+      pendingGeneratedCaptions = false;
       lastAppliedPassConfig = null;
       lastAppliedPassResult = null;
       lastPlayerAudio = null;
@@ -3702,6 +3775,10 @@
     videoMetadata = { title: "", channel: "" };
     currentPassResult = null;
     lastKnownCaps = null;
+    verifiedCaps = null;
+    capsRequest = null;
+    capsRetryAfter = 0;
+    pendingGeneratedCaptions = false;
     lastAppliedPassConfig = null;
     lastAppliedPassResult = null;
     lastPlayerAudio = null;
@@ -4011,6 +4088,7 @@
     if (area !== "local") return;
 
     let geminiSettingsChanged = false;
+    let dubModeChanged = false;
     if (changes.ttsSettings) {
       const previousTts = ttsSettings;
       const newTtsSettings = normalizeTtsSettings(changes.ttsSettings.newValue);
@@ -4043,6 +4121,7 @@
       const previousGeminiKey = previousTts.geminiApiKey;
       const previousGeminiModel = previousTts.geminiModel;
       ttsSettings = newTtsSettings;
+      dubModeChanged = previousTts.dubMode !== ttsSettings.dubMode;
       geminiSettingsChanged = ttsSettings.geminiApiKey !== previousGeminiKey ||
         ttsSettings.geminiModel !== previousGeminiModel;
       if (geminiSettingsChanged) {
@@ -4059,7 +4138,7 @@
         clearDubFeedback();
       }
       if (!changes.settings) {
-        if (geminiSettingsChanged) scheduleTranslationBatches();
+        if (geminiSettingsChanged || dubModeChanged) scheduleTranslationBatches();
         const caps = lastKnownCaps?.videoId === currentVideoId ? lastKnownCaps.caps : null;
         const currentConfig = getPassConfig(currentPassIdx);
         const needsAudioRestore = settings.enabled && loopActive &&
@@ -4111,6 +4190,10 @@
       notifyTranscriptUpdated();
       currentPassResult = null;
       lastKnownCaps = null;
+      verifiedCaps = null;
+      capsRequest = null;
+      capsRetryAfter = 0;
+      pendingGeneratedCaptions = false;
     }
     if (
       languagesChanged &&
@@ -4154,7 +4237,9 @@
       return;
     }
 
-    if (geminiSettingsChanged && !languagesChanged) scheduleTranslationBatches();
+    if ((geminiSettingsChanged || dubModeChanged) && !languagesChanged) {
+      scheduleTranslationBatches();
+    }
     if (changes.ttsSettings && !languagesChanged) syncDubActivation(currentPassResult);
 
     if (settings.targetLang !== prevTarget) {
@@ -4186,12 +4271,15 @@
     await loadSettings();
     syncLoopTickerState();
 
-    document.addEventListener("click", event => {
+    const unlockFromGesture = event => {
       const target = event.target;
       if (target && typeof target.closest === "function" && target.closest("#movie_player, #yt-lang-loop-hud")) {
         unlockDubAudio();
       }
-    }, true);
+    };
+    document.addEventListener("click", unlockFromGesture, true);
+    document.addEventListener("pointerdown", unlockFromGesture, true);
+    document.addEventListener("touchstart", unlockFromGesture, true);
 
     window.addEventListener("resize", () => {
       ensureHudMounted();

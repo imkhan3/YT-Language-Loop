@@ -122,7 +122,7 @@
       }
     } catch (_) {}
 
-    if (strings.length === 0 && track && typeof track === "object") {
+    if (track && typeof track === "object") {
       for (const key of ["id", "name", "languageCode", "languageName"]) {
         if (typeof track[key] === "string") strings.push(track[key]);
       }
@@ -190,7 +190,8 @@
       const reason = result.reason || "";
       const retryable =
         reason === "Audio track API unavailable" ||
-        reason === "Audio tracks are not available yet";
+        reason === "Audio tracks are not available yet" ||
+        reason === "No alternate audio tracks on this video";
       if (
         result.ok ||
         !retryable ||
@@ -515,6 +516,16 @@ function formatSrtTime(ms) {
     };
   }
 
+  async function getReadyCapabilities(targetLang, sourceLang) {
+    let caps;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      caps = getCapabilities(targetLang, sourceLang);
+      if (caps.audioTrackCount > 1 || attempt === 4) return caps;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return caps;
+  }
+
   window.addEventListener("message", async (event) => {
     if (event.source !== window || !event.data || event.data.source !== SOURCE_CONTENT) {
       return;
@@ -551,7 +562,7 @@ function formatSrtTime(ms) {
       const caps = getCapabilities(payload.targetLang, payload.sourceLang);
       result = { audioRes, subRes, caps };
     } else if (action === "GET_CAPABILITIES") {
-      result = getCapabilities(payload.targetLang, payload.sourceLang);
+      result = await getReadyCapabilities(payload.targetLang, payload.sourceLang);
     }
 
     window.postMessage({ source: SOURCE_PAGE, id, result }, "*");

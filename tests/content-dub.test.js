@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function createHarness(decodedAudio = null, AudioContext = undefined) {
+function createHarness(decodedAudio = null, AudioContext = undefined, mobile = false) {
   const sent = [];
   let pageListener;
   let storageListener;
@@ -87,9 +87,11 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
   }
   const window = {
     location: { href: "https://www.youtube.com/watch?v=video1" },
+    matchMedia() { return { matches: mobile }; },
     addEventListener(type, listener) { if (type === "message") pageListener = listener; },
     postMessage(message) {
-      if (message.action === "APPLY_PASS" || message.action === "GENERATE_BILINGUAL_SRT") {
+      if (message.action === "APPLY_PASS" || message.action === "GET_CAPABILITIES" ||
+          message.action === "GENERATE_BILINGUAL_SRT") {
         sent.push(message);
         Promise.resolve(pageHandler(message.payload, message.action)).then(result => pageListener({
           source: window,
@@ -193,6 +195,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined) {
           storeDubCueAudio({ key, cueIdx: index, videoId: currentVideoId, generation: dubCacheGeneration }, "", "audio/wav");
         },
         shouldPrefetchAiDub, shouldUseAiDub, ensureDubPrefetchForCurrentBlock,
+        applyDubAudioVolume, preloadNextDubCue,
         syncDubActivation, syncDubPlayback, setDubMuteActive, attachVideoListeners, stopDubPlayback,
         applyPassSettings, runTransition, seekAndWait, generateBilingualCuesForDubbing,
         buildBlocks, buildDubPhraseGroups, renderCustomSubtitle, unlockDubAudio, findBatchSilences, splitBatchAudio,
@@ -733,6 +736,79 @@ test("prefetch policy respects configured target passes, credentials, and native
   assert.equal(h.hooks.shouldPrefetchAiDub(), false);
 });
 
+test("auto prefetch waits for capabilities and respects native audio; force bypasses the wait", async () => {
+  for (const native of [true, false]) {
+    const h = createHarness();
+    h.hooks.setup({ playbacks: passes }, { dubMode: "auto", azureKey: "key" },
+      [{ start: 0, end: 1, sourceText: "source", targetText: "target" }]);
+    let finish;
+    h.setPageHandler((payload, action) => action === "GET_CAPABILITIES"
+      ? new Promise(resolve => { finish = resolve; })
+      : Promise.resolve({}));
+    h.setRuntimeHandler(() => new Promise(() => {}));
+    assert.equal(h.hooks.shouldPrefetchAiDub(), false);
+    h.hooks.ensureDubPrefetchForCurrentBlock();
+    assert.equal(h.sent.filter(message => message.action === "GET_CAPABILITIES").length, 1);
+    assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), false);
+    finish({ audioTrackCount: 2, hasTargetAudio: native });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), !native);
+  }
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" },
+    [{ start: 0, end: 1, sourceText: "source", targetText: "target" }]);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.hooks.ensureDubPrefetchForCurrentBlock();
+  assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), true);
+  assert.equal(h.sent.some(message => message.action === "GET_CAPABILITIES"), false);
+});
+
+test("single-track pass results are not permanently cached", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "off" }, []);
+  h.hooks.setPass(1);
+  await h.hooks.applyPassSettings(1);
+  await h.hooks.applyPassSettings(1);
+  assert.equal(h.sent.filter(message => message.action === "APPLY_PASS").length, 2);
+});
+
+test("capability responses from a previous video cannot start prefetch on the next video", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "auto", azureKey: "key" },
+    [{ start: 0, end: 1, sourceText: "source", targetText: "target" }]);
+  const responses = [];
+  h.setPageHandler(() => new Promise(resolve => responses.push(resolve)));
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.hooks.ensureDubPrefetchForCurrentBlock();
+  h.hooks.setTickerState("video2", true, true, false, false);
+  responses[0]({ audioTrackCount: 1, hasTargetAudio: false });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), false);
+  assert.equal(responses.length, 2);
+  responses[1]({ audioTrackCount: 2, hasTargetAudio: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), false);
+});
+
+test("native target audio prevents generated caption requests until dubbing is forced", async () => {
+  const h = createHarness();
+  const cues = [{ start: 0, end: 1, sourceText: "source", targetText: "" }];
+  h.hooks.setup({ playbacks: passes }, { dubMode: "auto", azureKey: "key" }, cues);
+  let finish;
+  h.setPageHandler((payload, action) => action === "GET_CAPABILITIES"
+    ? new Promise(resolve => { finish = resolve; })
+    : new Promise(() => {}));
+  await h.hooks.generateBilingualCuesForDubbing(cues);
+  assert.equal(h.sent.some(message => message.action === "GENERATE_BILINGUAL_SRT"), false);
+  finish({ audioTrackCount: 2, hasTargetAudio: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.sent.some(message => message.action === "GENERATE_BILINGUAL_SRT"), false);
+  h.changeTts({ dubMode: "force", azureKey: "key" });
+  h.hooks.generateBilingualCuesForDubbing(cues);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.sent.some(message => message.action === "GENERATE_BILINGUAL_SRT"), true);
+});
+
 test("does not rebuild translation queue while needed batches are in flight or queued", () => {
   const h = createHarness();
   const cues = Array.from({ length: 30 }, (_, i) => ({
@@ -776,6 +852,10 @@ test("keeps the current pass if proactive caption generation finishes after a tr
 test("reuses matching applied pass configuration, but invalidates it on settings changes", async () => {
   const h = createHarness();
   h.hooks.setup({ playbacks: passes }, {}, []);
+  h.setPageHandler(async () => ({
+    audioRes: { ok: true }, subRes: { ok: true },
+    caps: { audioTrackCount: 2, hasTargetAudio: true }
+  }));
   await h.hooks.applyPassSettings(1);
   h.hooks.setPass(1);
   await h.hooks.applyPassSettings(1);
@@ -1560,6 +1640,100 @@ test("dubVolume: 1.5 would attach a GainNode with gain.value = 1.5 when dubAudio
   assert.equal(h.audios[1].volume, 1);
   h.changeTts({ dubVolume: 0.8, voice: "en-US-AvaNeural" });
   assert.equal(h.audios[1].volume, 1);
+});
+
+test("mobile gain scales both decks and tracks storage updates after a preload swap", async () => {
+  let context;
+  class MockAudioContext {
+    constructor() {
+      context = this;
+      this.state = "suspended";
+      this.sampleRate = 24000;
+      this.destination = {};
+      this.gains = new Map();
+    }
+    createBuffer() { return {}; }
+    createBufferSource() { return { connect() {}, start() {} }; }
+    createMediaElementSource(audio) {
+      assert.equal(this.state, "running");
+      return { connect: gain => this.gains.set(audio, gain) };
+    }
+    createGain() { return { gain: { value: 1 }, connect() {} }; }
+    resume() { this.state = "running"; return Promise.resolve(); }
+    suspend() { this.state = "suspended"; return Promise.resolve(); }
+  }
+  const h = createHarness(null, MockAudioContext, true);
+  const cues = [
+    { start: 0, end: 1, sourceText: "one", targetText: "one." },
+    { start: 2, end: 3, sourceText: "two", targetText: "two." }
+  ];
+  h.hooks.setup({ playbacks: [{ audio: "target", subtitles: "target", speed: 1 }], numPlaybacks: 1 },
+    { dubMode: "force", azureKey: "key", phraseGrouping: false, dubVolume: 0.5 }, cues);
+  h.hooks.setTickerState("video1", true, true, false, false);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.video.volume = 0.8;
+  h.hooks.unlockDubAudio();
+  await new Promise(resolve => setImmediate(resolve));
+  h.hooks.addGroupUrl(0, "blob:first");
+  h.hooks.addGroupUrl(1, "blob:second");
+  h.video.paused = false;
+  h.advanceTo(0.1);
+  h.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  const first = h.hooks.activeAudio();
+  assert.equal(context.gains.get(first).gain.value, 0.4);
+  assert.equal(first.volume, 1);
+  h.changeTts({ dubMode: "force", azureKey: "key", phraseGrouping: false, dubVolume: 1.5 });
+  assert.equal(context.gains.get(first).gain.value, 0.8 * 1.5);
+  h.hooks.preloadNextDubCue(0);
+  assert.ok(h.audios.some(audio => audio !== first && audio.src === "blob:second"));
+  first.finish();
+  for (const time of [0.6, 1.1, 1.6, 2.1]) {
+    h.advanceTo(time);
+    h.tick();
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  const second = h.hooks.activeAudio();
+  assert.notEqual(second, first);
+  assert.equal(context.gains.get(second).gain.value, 0.8 * 1.5);
+  h.changeTts({ dubMode: "force", azureKey: "key", phraseGrouping: false, dubVolume: 0.6 });
+  assert.equal(context.gains.get(second).gain.value, 0.8 * 0.6);
+});
+
+test("mobile volume does not route audio into a suspended context", async () => {
+  let resume;
+  let context;
+  class MockAudioContext {
+    constructor() { context = this; this.state = "suspended"; this.sampleRate = 24000; this.destination = {}; this.sources = 0; }
+    createBuffer() { return {}; }
+    createBufferSource() { return { connect() {}, start() {} }; }
+    createMediaElementSource() { this.sources++; return { connect() {} }; }
+    createGain() { return { gain: {}, connect() {} }; }
+    resume() { return new Promise(resolve => { resume = () => { this.state = "running"; resolve(); }; }); }
+    suspend() { this.state = "suspended"; return Promise.resolve(); }
+  }
+  const h = createHarness(null, MockAudioContext, true);
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key", dubVolume: 0.5 }, []);
+  h.hooks.unlockDubAudio();
+  h.hooks.applyDubAudioVolume();
+  assert.equal(context.sources, 0);
+  resume();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(context.sources, 1);
+});
+
+test("unlock restores the scaled volume when playback changes during the unlock", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key", dubVolume: 0.5 }, []);
+  const audio = h.hooks.activeAudio();
+  let finish;
+  audio.play = () => new Promise(resolve => { finish = resolve; });
+  h.hooks.unlockDubAudio();
+  h.hooks.stopDubPlayback(false);
+  h.video.volume = 0.8;
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(audio.volume, 0.4);
 });
 
 test("cueTargetText skips unspeakable cues (only non-speech tags) silently", () => {

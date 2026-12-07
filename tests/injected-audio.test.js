@@ -31,7 +31,7 @@ function createHarness(player, fetch = async () => ({ ok: true, text: async () =
   const source = fs.readFileSync(path.join(__dirname, "..", "injected.js"), "utf8")
     .replace(/\}\)\(\);\s*$/, `
       globalThis.testHooks = {
-        setAudioLanguage, handleCapturedTimedtext, timedtextCache,
+        setAudioLanguage, getReadyCapabilities, handleCapturedTimedtext, timedtextCache,
         fetchSubtitlesForLang, generateBilingualSrt
       };
     })();`);
@@ -93,6 +93,24 @@ test("retries when audio tracks are not available yet", async () => {
   assert.equal(result.ok, true);
   assert.equal(calls, 3);
   assert.equal(h.retries(), 2);
+});
+
+test("rechecks a single initializing track and detects language codes despite localized names", async () => {
+  let calls = 0;
+  const target = { languageCode: "ar-SA", getLanguageInfo: () => ({ name: "العربية" }) };
+  const player = {
+    getAvailableAudioTracks() {
+      return ++calls < 3 ? [{ id: "en" }] : [{ id: "en" }, target];
+    },
+    getAudioTrack: () => target
+  };
+  const h = createHarness(player);
+  const caps = await h.getReadyCapabilities("ar", "en");
+  assert.equal(caps.audioTrackCount, 2);
+  assert.equal(caps.hasTargetAudio, true);
+  calls = 0;
+  assert.equal((await h.setAudioLanguage("ar")).ok, true);
+  assert.equal(calls, 3);
 });
 
 test("caps captured and directly fetched timedtext without evicting on replacement", async () => {
