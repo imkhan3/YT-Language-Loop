@@ -125,6 +125,28 @@ test("zero audio tracks are ready only once the player response is available", a
   assert.equal(notReady.ready, false);
 });
 
+test("stale initial or live player responses only block readiness when the live video id cannot confirm", async () => {
+  const stale = { videoDetails: { videoId: "oldVideo" } };
+  const h1 = createHarness({
+    getAvailableAudioTracks: () => [],
+    getVideoData: () => ({ video_id: "video1" }),
+    readyState: 1
+  });
+  h1.window.ytInitialPlayerResponse = stale;
+  assert.equal((await h1.getReadyCapabilities("ar", "en")).ready, true);
+
+  const h2 = createHarness({
+    getAvailableAudioTracks: () => [],
+    getPlayerResponse: () => stale,
+    readyState: 1
+  });
+  assert.equal((await h2.getReadyCapabilities("ar", "en")).ready, false);
+
+  const h3 = createHarness({ getAvailableAudioTracks: () => [], readyState: 1 });
+  h3.window.ytInitialPlayerResponse = stale;
+  assert.equal((await h3.getReadyCapabilities("ar", "en")).ready, true);
+});
+
 test("caps captured and directly fetched timedtext without evicting on replacement", async () => {
   const player = {
     getPlayerResponse() {

@@ -510,10 +510,19 @@ function formatSrtTime(ms) {
     );
 
     const video = document.querySelector("video.html5-main-video") || document.querySelector("video");
-    const playerResponse = player?.getPlayerResponse?.() || window.ytInitialPlayerResponse;
     const currentId = getVideoId();
+    const liveResponse = player?.getPlayerResponse?.();
+    const initialResponse = window.ytInitialPlayerResponse?.videoDetails?.videoId === currentId
+      ? window.ytInitialPlayerResponse
+      : null;
+    const playerResponse =
+      (liveResponse?.videoDetails?.videoId === currentId ? liveResponse : null) ||
+      initialResponse ||
+      liveResponse;
+    const liveVideoId = player?.getVideoData?.()?.video_id || "";
     const responseId = playerResponse?.videoDetails?.videoId || "";
-    const idMatches = !currentId || !responseId || responseId === currentId;
+    const activeId = liveVideoId || responseId;
+    const idMatches = !currentId || !activeId || activeId === currentId;
     const hasTrackApi = typeof player?.getAvailableAudioTracks === "function";
     const ready = Boolean(player && idMatches &&
       (!hasTrackApi || Boolean(playerResponse) || (video && video.readyState >= 1)));

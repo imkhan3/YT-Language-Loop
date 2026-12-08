@@ -1224,14 +1224,15 @@
           !Number.isInteger(caps?.audioTrackCount) || caps.audioTrackCount < 0 ||
           typeof caps.hasTargetAudio !== "boolean") {
         console.warn("[YT Lang Loop] Could not resolve audio capabilities:", caps?.reason || "Audio tracks unavailable");
-        capsRetryAfter = Date.now() + 3000;
+        const retryMs = caps?.ready === false ? 1000 : 3000;
+        capsRetryAfter = Date.now() + retryMs;
         setTimeout(() => {
           if (videoId === currentVideoId && settings.enabled) {
             scheduleTranslationBatches();
             ensureDubPrefetchForCurrentBlock();
             if (pendingGeneratedCaptions) generateBilingualCuesForDubbing(cues);
           }
-        }, 3000);
+        }, retryMs);
         return;
       }
       capsRetryAfter = 0;
@@ -2477,11 +2478,18 @@
       if (passConfig.videoId === currentVideoId) lastPlayerAudio = null;
       return res;
     }
-    if (res?.caps?.audioTrackCount > 1) {
+    const passCaps = res?.caps;
+    const capsValid = passCaps?.ready !== false &&
+      Number.isInteger(passCaps?.audioTrackCount) && typeof passCaps?.hasTargetAudio === "boolean";
+    const unverified = !(verifiedCaps?.videoId === currentVideoId &&
+      verifiedCaps.sourceLang === settings.sourceLang &&
+      verifiedCaps.targetLang === settings.targetLang);
+    if (capsValid && (passCaps.audioTrackCount > 1 || (unverified && passCaps.ready === true))) {
       verifiedCaps = {
         videoId: currentVideoId, sourceLang: settings.sourceLang,
         targetLang: settings.targetLang, caps: res.caps
       };
+      capsRetryAfter = 0;
     } else if (res?.caps && resolvedAiCapabilities()) {
       res = { ...res, caps: resolvedAiCapabilities() };
     }

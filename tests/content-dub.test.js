@@ -825,6 +825,26 @@ test("native target audio prevents generated caption requests until dubbing is f
   assert.equal(h.sent.some(message => message.action === "GENERATE_BILINGUAL_SRT"), true);
 });
 
+test("ready APPLY_PASS capabilities unblock AI dubbing despite the capability retry lock", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "auto", azureKey: "key" },
+    [{ start: 0, end: 1, sourceText: "source", targetText: "target" }]);
+  let ready = false;
+  h.setPageHandler((payload, action) => Promise.resolve(action === "GET_CAPABILITIES"
+    ? { audioTrackCount: 0, hasTargetAudio: false, ready: false }
+    : { audioRes: { ok: false }, subRes: { ok: true },
+        caps: { audioTrackCount: 0, hasTargetAudio: false, ready } }));
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.hooks.ensureDubPrefetchForCurrentBlock();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.shouldPrefetchAiDub(), false);
+  ready = true;
+  h.hooks.setPass(1);
+  await h.hooks.applyPassSettings(1);
+  assert.equal(h.hooks.shouldPrefetchAiDub(), true);
+  assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), true);
+});
+
 test("does not rebuild translation queue while needed batches are in flight or queued", () => {
   const h = createHarness();
   const cues = Array.from({ length: 30 }, (_, i) => ({
