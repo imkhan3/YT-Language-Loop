@@ -1135,7 +1135,7 @@
       return false;
     }
     const caps = resolvedAiCapabilities();
-    const noNativeTargetAudio = Boolean(passResult && caps) &&
+    const noNativeTargetAudio = Boolean(caps) &&
       !(caps.audioTrackCount > 1 && caps.hasTargetAudio);
     return ttsSettings.dubMode === "force" || noNativeTargetAudio;
   }
@@ -1220,7 +1220,8 @@
         requestAiCapabilities();
         return;
       }
-      if (!Number.isInteger(caps?.audioTrackCount) || caps.audioTrackCount < 1 ||
+      if (caps?.ready === false ||
+          !Number.isInteger(caps?.audioTrackCount) || caps.audioTrackCount < 0 ||
           typeof caps.hasTargetAudio !== "boolean") {
         console.warn("[YT Lang Loop] Could not resolve audio capabilities:", caps?.reason || "Audio tracks unavailable");
         capsRetryAfter = Date.now() + 3000;

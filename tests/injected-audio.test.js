@@ -113,6 +113,18 @@ test("rechecks a single initializing track and detects language codes despite lo
   assert.equal(calls, 3);
 });
 
+test("zero audio tracks are ready only once the player response is available", async () => {
+  const ready = await createHarness({
+    getAvailableAudioTracks: () => [],
+    getPlayerResponse: () => ({ videoDetails: { videoId: "video1" } })
+  }).getReadyCapabilities("ar", "en");
+  assert.equal(ready.audioTrackCount, 0);
+  assert.equal(ready.ready, true);
+  const notReady = await createHarness({ getAvailableAudioTracks: () => [] })
+    .getReadyCapabilities("ar", "en");
+  assert.equal(notReady.ready, false);
+});
+
 test("caps captured and directly fetched timedtext without evicting on replacement", async () => {
   const player = {
     getPlayerResponse() {

@@ -509,10 +509,20 @@ function formatSrtTime(ms) {
       inspectAudioTrack(t).some((s) => matchesLang(s, sourceLang))
     );
 
+    const video = document.querySelector("video.html5-main-video") || document.querySelector("video");
+    const playerResponse = player?.getPlayerResponse?.() || window.ytInitialPlayerResponse;
+    const currentId = getVideoId();
+    const responseId = playerResponse?.videoDetails?.videoId || "";
+    const idMatches = !currentId || !responseId || responseId === currentId;
+    const hasTrackApi = typeof player?.getAvailableAudioTracks === "function";
+    const ready = Boolean(player && idMatches &&
+      (!hasTrackApi || Boolean(playerResponse) || (video && video.readyState >= 1)));
+
     return {
       audioTrackCount: audioTracks.length,
       hasTargetAudio,
-      hasSourceAudio
+      hasSourceAudio,
+      ready
     };
   }
 
@@ -520,7 +530,7 @@ function formatSrtTime(ms) {
     let caps;
     for (let attempt = 0; attempt < 5; attempt++) {
       caps = getCapabilities(targetLang, sourceLang);
-      if (caps.audioTrackCount > 1 || attempt === 4) return caps;
+      if ((caps.ready && caps.audioTrackCount > 1) || attempt === 4) return caps;
       await new Promise(resolve => setTimeout(resolve, 250));
     }
     return caps;

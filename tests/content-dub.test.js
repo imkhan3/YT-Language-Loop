@@ -763,6 +763,22 @@ test("auto prefetch waits for capabilities and respects native audio; force bypa
   assert.equal(h.sent.some(message => message.action === "GET_CAPABILITIES"), false);
 });
 
+test("ready capabilities with zero audio tracks enable AI dubbing; unready ones keep waiting", async () => {
+  for (const ready of [true, false]) {
+    const h = createHarness();
+    h.hooks.setup({ playbacks: passes }, { dubMode: "auto", azureKey: "key" },
+      [{ start: 0, end: 1, sourceText: "source", targetText: "target" }]);
+    h.setPageHandler((payload, action) => action === "GET_CAPABILITIES"
+      ? Promise.resolve({ audioTrackCount: 0, hasTargetAudio: false, ready })
+      : Promise.resolve({}));
+    h.setRuntimeHandler(() => new Promise(() => {}));
+    h.hooks.ensureDubPrefetchForCurrentBlock();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), ready);
+    assert.equal(h.hooks.shouldPrefetchAiDub(), ready);
+  }
+});
+
 test("single-track pass results are not permanently cached", async () => {
   const h = createHarness();
   h.hooks.setup({ playbacks: passes }, { dubMode: "off" }, []);
