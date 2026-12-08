@@ -40,7 +40,11 @@
 
         <div class="field inline-field">
           <label for="subtitlesPerLoop">Subtitles before loop</label>
-          <input type="number" id="subtitlesPerLoop" min="1" max="50" step="1" />
+          <div class="stepper-control">
+            <button type="button" id="subtitlesDecBtn" class="stepper-btn" aria-label="Decrease subtitles before loop">&minus;</button>
+            <input type="number" id="subtitlesPerLoop" min="1" max="50" step="1" />
+            <button type="button" id="subtitlesIncBtn" class="stepper-btn" aria-label="Increase subtitles before loop">+</button>
+          </div>
         </div>
         <div class="field inline-field">
           <label for="subtitleScale">Subtitle size</label>

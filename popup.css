@@ -434,6 +434,42 @@ select:focus {
   color: var(--accent);
 }
 
+.stepper-control {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.stepper-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+  touch-action: manipulation;
+}
+
+body.is-tab .stepper-btn {
+  display: inline-flex;
+}
+
+@media (pointer: coarse) {
+  .stepper-btn {
+    display: inline-flex;
+  }
+}
+
+.speed-control {
+  flex-wrap: nowrap;
+}
+
+.speed-control input.speed-input {
+  min-width: 0;
+}
+
 .playback-controls {
   display: grid;
   grid-template-columns: 1.2fr 1fr;

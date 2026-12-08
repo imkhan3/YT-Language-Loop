@@ -76,6 +76,8 @@ const els = {
   sourceLang: document.getElementById("sourceLang"),
   swapLangsBtn: document.getElementById("swapLangsBtn"),
   subtitlesPerLoop: document.getElementById("subtitlesPerLoop"),
+  subtitlesDecBtn: document.getElementById("subtitlesDecBtn"),
+  subtitlesIncBtn: document.getElementById("subtitlesIncBtn"),
   subtitleScale: document.getElementById("subtitleScale"),
   subtitleScaleValue: document.getElementById("subtitleScaleValue"),
   numPlaybacks: document.getElementById("numPlaybacks"),
@@ -125,6 +127,16 @@ function clamp(val, min, max, fallback) {
 function normalizeSpeed(val, fallback = 1.0) {
   const clamped = clamp(Number(val), 0.25, 2.0, fallback);
   return Math.round(clamped * 100) / 100;
+}
+
+function createStepperButton(text, label, onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "stepper-btn";
+  btn.textContent = text;
+  btn.setAttribute("aria-label", label);
+  btn.addEventListener("click", onClick);
+  return btn;
 }
 
 function normalizeSubtitleScale(value) {
@@ -651,9 +663,8 @@ function renderPlaybacks() {
     title.className = "playback-title";
     title.textContent = `Playback ${i + 1}`;
 
-    const speedControl = document.createElement("label");
+    const speedControl = document.createElement("div");
     speedControl.className = "speed-control";
-    speedControl.setAttribute("for", `speed-${i}`);
 
     const speedLabel = document.createElement("span");
     speedLabel.textContent = "Speed:";
@@ -686,8 +697,19 @@ function renderPlaybacks() {
     speedUnit.className = "speed-unit";
     speedUnit.textContent = "x";
 
+    const stepSpeed = delta => {
+      const val = normalizeSpeed((playbackCache[i].speed ?? 1.0) + delta, 1.0);
+      playbackCache[i].speed = val;
+      speedInput.value = val.toFixed(2);
+      saveSettings();
+    };
+    const speedDec = createStepperButton("\u2212", `Decrease Playback ${i + 1} speed`, () => stepSpeed(-0.05));
+    const speedInc = createStepperButton("+", `Increase Playback ${i + 1} speed`, () => stepSpeed(0.05));
+
     speedControl.appendChild(speedLabel);
+    speedControl.appendChild(speedDec);
     speedControl.appendChild(speedInput);
+    speedControl.appendChild(speedInc);
     speedControl.appendChild(speedUnit);
 
     top.appendChild(title);
@@ -887,6 +909,11 @@ function bindEvents() {
 
   els.swapLangsBtn.addEventListener("click", async () => {
     [state.targetLang, state.sourceLang] = [state.sourceLang, state.targetLang];
+    const flip = value => value === "target" ? "source" : value === "source" ? "target" : value;
+    for (const pb of playbackCache) {
+      pb.audio = flip(pb.audio);
+      pb.subtitles = flip(pb.subtitles);
+    }
     syncFormFromState();
     switchVoiceForTargetLanguage();
     await saveSettings(true);
@@ -914,6 +941,15 @@ function bindEvents() {
     els.subtitlesPerLoop.value = val;
     saveSettings();
   });
+
+  const stepSubtitles = delta => {
+    const val = clamp((parseInt(els.subtitlesPerLoop.value, 10) || state.subtitlesPerLoop) + delta, 1, 50, 5);
+    state.subtitlesPerLoop = val;
+    els.subtitlesPerLoop.value = val;
+    saveSettings();
+  };
+  els.subtitlesDecBtn.addEventListener("click", () => stepSubtitles(-1));
+  els.subtitlesIncBtn.addEventListener("click", () => stepSubtitles(1));
 
   const updateSubtitleScale = () => {
     state.subtitleScale = normalizeSubtitleScale(Number(els.subtitleScale.value));

@@ -504,6 +504,68 @@ test("swap updates languages, voice, playback labels, cache status, and transcri
   assert.equal(h.stored.settings.sourceLang, "en");
 });
 
+function findByLabel(element, label) {
+  if (element["aria-label"] === label) return element;
+  for (const child of element.children) {
+    const found = findByLabel(child, label);
+    if (found) return found;
+  }
+  return null;
+}
+
+test("swap reverses audio and subtitles for every cached pass and persists them", async () => {
+  const h = createHarness({
+    settings: { targetLang: "ar", sourceLang: "en", numPlaybacks: 3, playbacks: [
+      { audio: "target", subtitles: "target", speed: 1 },
+      { audio: "source", subtitles: "both", speed: 0.75 },
+      { audio: "target", subtitles: "off", speed: 1 },
+      { audio: "target", subtitles: "target", speed: 1 }
+    ] }
+  }, true);
+  await h.hooks.init();
+  await h.element("swapLangsBtn").dispatch("click");
+  assert.deepEqual(h.stored.settings.playbacks, [
+    { audio: "source", subtitles: "source", speed: 1 },
+    { audio: "target", subtitles: "both", speed: 0.75 },
+    { audio: "source", subtitles: "off", speed: 1 }
+  ]);
+  h.element("numPlaybacks").value = "4";
+  await h.element("numPlaybacks").dispatch("change");
+  assert.deepEqual(h.stored.settings.playbacks[3], { audio: "source", subtitles: "source", speed: 1 });
+});
+
+test("subtitles-before-loop steppers step by one and clamp", async () => {
+  const h = createHarness({ settings: { subtitlesPerLoop: 2 } }, true);
+  await h.hooks.init();
+  await h.element("subtitlesDecBtn").dispatch("click");
+  assert.equal(h.stored.settings.subtitlesPerLoop, 1);
+  await h.element("subtitlesDecBtn").dispatch("click");
+  assert.equal(h.stored.settings.subtitlesPerLoop, 1);
+  h.element("subtitlesPerLoop").value = "50";
+  await h.element("subtitlesIncBtn").dispatch("click");
+  assert.equal(h.stored.settings.subtitlesPerLoop, 50);
+  assert.equal(h.element("subtitlesPerLoop").value, 50);
+  h.element("subtitlesPerLoop").value = "49";
+  await h.element("subtitlesIncBtn").dispatch("click");
+  assert.equal(h.element("subtitlesPerLoop").value, 50);
+});
+
+test("per-playback speed steppers avoid float drift and clamp", async () => {
+  const h = createHarness({ settings: { numPlaybacks: 1, playbacks: [
+    { audio: "target", subtitles: "target", speed: 0.75 }
+  ] } }, true);
+  await h.hooks.init();
+  const list = h.element("playback-list");
+  await findByLabel(list, "Increase Playback 1 speed").dispatch("click");
+  assert.equal(h.stored.settings.playbacks[0].speed, 0.8);
+  await findByLabel(list, "Decrease Playback 1 speed").dispatch("click");
+  assert.equal(h.stored.settings.playbacks[0].speed, 0.75);
+  for (let i = 0; i < 12; i++) await findByLabel(list, "Decrease Playback 1 speed").dispatch("click");
+  assert.equal(h.stored.settings.playbacks[0].speed, 0.25);
+  for (let i = 0; i < 40; i++) await findByLabel(list, "Increase Playback 1 speed").dispatch("click");
+  assert.equal(h.stored.settings.playbacks[0].speed, 2);
+});
+
 test("changing languages or resetting refreshes cache status for the current pair", async () => {
   const h = createHarness({}, true);
   await h.hooks.init();
