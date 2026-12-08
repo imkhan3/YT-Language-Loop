@@ -62,6 +62,7 @@
   let lastProgrammaticSeekTo = null;
   let lastPostTransitionTime = null;
   let usingSrt = false;
+  let srtRawText = "";
   let usingGeneratedSrt = false;
   let captionLoadError = "";
   let captionGenerationRequest = 0;
@@ -463,68 +464,105 @@
   }
 
   function parseSrtTimestamp(value) {
-    const match = /^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})$/.exec(value);
+    const match = /^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/.exec(value);
     if (!match) return null;
     const [, hours, minutes, seconds, milliseconds] = match;
     return (
       Number(hours) * 3600 +
       Number(minutes) * 60 +
       Number(seconds) +
-      Number(milliseconds) / 1000
+      Number(milliseconds.padEnd(3, "0")) / 1000
     );
   }
+
+  const SRT_BIDI_CHARS = /[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+  const SRT_TIMING_LINE =
+    /^(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})(?:\s+.*)?$/;
+  const RTL_SCRIPT = /[\u0590-\u08FF]/;
 
   function parseSrt(raw) {
     if (typeof raw !== "string" || !raw.trim()) return [];
 
+    const targetIsRtl = isRtlLang(settings.targetLang);
+    const sourceIsRtl = isRtlLang(settings.sourceLang);
+    const mixedScripts = targetIsRtl !== sourceIsRtl;
     const rawCues = [];
-    const cueBlocks = raw.replace(/^\uFEFF/, "").trim().split(/\r?\n\s*\r?\n/);
+    const cueBlocks = raw.replace(/^\uFEFF/, "").trim().split(/\r?\n[ \t\u200E\u200F\uFEFF]*\r?\n/);
     let order = 0;
     for (const cueBlock of cueBlocks) {
       const lines = cueBlock.split(/\r?\n/);
-      if (lines.length < 3 || !/^\d+$/.test(lines[0].trim())) continue;
-
-      const timing = /^(\d{2}:\d{2}:\d{2}[,.]\d{3})\s+-->\s+(\d{2}:\d{2}:\d{2}[,.]\d{3})$/.exec(
-        lines[1].trim()
-      );
+      const first = lines[0].replace(SRT_BIDI_CHARS, "").trim();
+      let timing = SRT_TIMING_LINE.exec(first);
+      let textStart = 1;
+      if (!timing) {
+        if (lines.length < 2 || !/^\d+$/.test(first)) continue;
+        timing = SRT_TIMING_LINE.exec(lines[1].replace(SRT_BIDI_CHARS, "").trim());
+        textStart = 2;
+      }
       if (!timing) continue;
 
       const start = parseSrtTimestamp(timing[1]);
       const end = parseSrtTimestamp(timing[2]);
-      const text = lines.slice(2).join("\n").trim();
+      const text = lines.slice(textStart).join("\n").trim();
       if (start === null || end === null || end <= start || !text) continue;
       rawCues.push({ start, end, text, order: order++ });
     }
 
     rawCues.sort((a, b) => a.start - b.start || a.end - b.end || a.order - b.order);
+
+    const scriptOf = (texts) => {
+      const lines = texts.join("\n").split(/\r?\n/).filter((line) => line.trim());
+      const rtl = lines.filter((line) => RTL_SCRIPT.test(line)).length;
+      if (rtl === 0) return "other";
+      return rtl === lines.length ? "rtl" : "mixed";
+    };
+    const pairsAcrossScripts = (group, cue) => {
+      const groupScript = scriptOf(group.cues.map((c) => c.text));
+      const cueScript = scriptOf([cue.text]);
+      if (groupScript === "mixed" || cueScript === "mixed" || groupScript === cueScript) return false;
+      if (Math.abs(cue.start - group.start) <= 0.25 && Math.abs(cue.end - group.end) <= 0.25) {
+        return true;
+      }
+      const overlap = Math.min(cue.end, group.end) - Math.max(cue.start, group.start);
+      const shorter = Math.min(cue.end - cue.start, group.end - group.start);
+      return overlap >= shorter * 0.5;
+    };
+
     const groups = [];
     for (const cue of rawCues) {
       let group = groups[groups.length - 1];
       if (
         !group ||
-        Math.abs(cue.start - group.start) > 0.05 ||
-        Math.abs(cue.end - group.end) > 0.05
+        (
+          (Math.abs(cue.start - group.start) > 0.05 || Math.abs(cue.end - group.end) > 0.05) &&
+          !(mixedScripts && pairsAcrossScripts(group, cue))
+        )
       ) {
         group = { start: cue.start, end: cue.end, cues: [] };
         groups.push(group);
       }
       group.cues.push(cue);
+      group.start = Math.min(group.start, cue.start);
+      group.end = Math.max(group.end, cue.end);
     }
 
     return normalizeCues(
       groups.map((group) => {
-        const targetIsRtl = isRtlLang(settings.targetLang);
-        const sourceIsRtl = isRtlLang(settings.sourceLang);
-        const rtlScriptCues = targetIsRtl !== sourceIsRtl
-          ? group.cues.filter((cue) => /[\u0590-\u08FF]/.test(cue.text))
-          : [];
         let sourceText;
         let targetText;
+        const lines = mixedScripts
+          ? group.cues.flatMap((cue) => cue.text.split(/\r?\n/)).filter((line) => line.trim())
+          : [];
+        const rtlLines = lines.filter((line) => RTL_SCRIPT.test(line));
+        const otherLines = lines.filter((line) => !RTL_SCRIPT.test(line));
 
-        if (targetIsRtl !== sourceIsRtl && (sourceIsRtl || rtlScriptCues.length > 0)) {
-          const rtlText = rtlScriptCues.map((cue) => cue.text).join("\n");
-          const otherText = group.cues.filter((cue) => !rtlScriptCues.includes(cue))
-            .map((cue) => cue.text).join("\n");
+        if (mixedScripts && (
+          (rtlLines.length > 0 && otherLines.length > 0) ||
+          (group.cues.length > 1 && sourceIsRtl) ||
+          (rtlLines.length > 0 && group.cues.length === 1)
+        )) {
+          const rtlText = rtlLines.join("\n");
+          const otherText = otherLines.join("\n");
           sourceText = sourceIsRtl ? rtlText : otherText;
           targetText = targetIsRtl ? rtlText : otherText;
         } else {
@@ -2826,12 +2864,16 @@
   async function handleSrtFile(file, videoId) {
     captionGenerationRequest++;
     try {
-      const segments = parseSrt(await readFileAsText(file));
+      const rawText = await readFileAsText(file);
+      const segments = parseSrt(rawText);
       if (segments.length === 0) {
         throw new Error("No valid dual-language SRT cues were found");
       }
 
-      await browser.storage.local.set({ [`srt_${videoId}`]: segments });
+      await browser.storage.local.set({
+        [`srt_${videoId}`]: segments,
+        [`srtRaw_${videoId}`]: rawText
+      });
       if (getVideoIdFromUrl() !== videoId) {
         setHudStatus(`SRT saved for video ${videoId}`);
         return;
@@ -2839,6 +2881,7 @@
 
       currentVideoId = videoId;
       usingSrt = true;
+      srtRawText = rawText;
       resetTranslationState();
       usingGeneratedSrt = false;
       videoCacheSource = "none";
@@ -2854,6 +2897,23 @@
     }
   }
 
+  function reprocessManualSrt(prevSource, prevTarget) {
+    let next = null;
+    if (srtRawText) {
+      const parsed = parseSrt(srtRawText);
+      if (parsed.length > 0) next = parsed;
+    } else if (settings.sourceLang === prevTarget && settings.targetLang === prevSource) {
+      next = cues.map(cue => ({ ...cue, sourceText: cue.targetText, targetText: cue.sourceText }));
+    }
+    if (!next) return;
+    cues = next;
+    if (currentVideoId) {
+      Promise.resolve(browser.storage.local.set?.({ [`srt_${currentVideoId}`]: next })).catch(err =>
+        console.error("[YT Lang Loop] Failed to save re-parsed SRT:", err));
+    }
+    rebuildBlocksAndSync();
+  }
+
   async function clearSrtForCurrentVideo() {
     const videoId = getVideoIdFromUrl();
     if (!videoId) return;
@@ -2862,9 +2922,10 @@
     setDubMuteActive(false, getVideoElement());
 
     try {
-      await browser.storage.local.remove(`srt_${videoId}`);
+      await browser.storage.local.remove([`srt_${videoId}`, `srtRaw_${videoId}`]);
       if (getVideoIdFromUrl() !== videoId) return;
       usingSrt = false;
+      srtRawText = "";
       resetTranslationState();
       usingGeneratedSrt = false;
       captionLoadError = "";
@@ -3777,6 +3838,7 @@
     dubFeedback = "";
     dubFeedbackIsError = false;
     currentVideoId = videoId;
+    srtRawText = "";
     syncLoopTickerState();
     videoCacheSource = "none";
     videoCacheSavedAt = null;
@@ -3818,13 +3880,16 @@
     if (loadRequest !== captionGenerationRequest || getVideoIdFromUrl() !== videoId) return;
 
     const storageKey = `srt_${videoId}`;
+    const rawKey = `srtRaw_${videoId}`;
     try {
-      const stored = await browser.storage.local.get(storageKey);
+      const stored = await browser.storage.local.get([storageKey, rawKey]);
       if (loadRequest !== captionGenerationRequest || getVideoIdFromUrl() !== videoId) return;
       if (isStoredSrt(stored[storageKey])) {
         usingSrt = true;
         usingGeneratedSrt = false;
-        cues = stored[storageKey];
+        srtRawText = typeof stored[rawKey] === "string" ? stored[rawKey] : "";
+        cues = srtRawText ? parseSrt(srtRawText) : stored[storageKey];
+        if (cues.length === 0) cues = stored[storageKey];
         rebuildBlocksAndSync();
         updateHud();
         return;
@@ -4203,6 +4268,9 @@
       capsRequest = null;
       capsRetryAfter = 0;
       pendingGeneratedCaptions = false;
+    }
+    if (languagesChanged && usingSrt && !usingGeneratedSrt) {
+      reprocessManualSrt(prevSource, prevTarget);
     }
     if (
       languagesChanged &&

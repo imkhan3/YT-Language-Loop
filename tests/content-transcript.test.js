@@ -274,6 +274,11 @@ function createHarness(options = {}) {
         settingsSnapshot() { return structuredClone(settings); },
         navigationState() { return { block: currentBlockIdx, pass: currentPassIdx }; },
         setLanguages(source, target) { settings.sourceLang = source; settings.targetLang = target; },
+        loadManualSrt(raw, cueList) {
+          usingSrt = true; usingGeneratedSrt = false; srtRawText = raw;
+          cues = cueList || parseSrt(raw);
+        },
+        currentCues() { return structuredClone(cues); },
         setOverlay(overlay, source, target) {
           hud.subtitleOverlay = overlay;
           hud.subtitleSourceLine = source;
@@ -358,6 +363,67 @@ ${second}`;
   }
   h.hooks.setLanguages("ar-SA", "en-US");
   assert.equal(h.hooks.parseSrt(srt("Hello", "مرحبا"))[0].sourceText, "مرحبا");
+});
+
+test("SRT splits single-cue bilingual lines, keeps wrapped single-language cues, and tolerates formatting", () => {
+  const h = createHarness();
+  const one = text => `1\n00:00:00,000 --> 00:00:02,000\n${text}`;
+  for (const [source, target] of [["ar", "en"], ["en", "ar"]]) {
+    h.hooks.setLanguages(source, target);
+    for (const text of ["مرحبا\nHello", "Hello\nمرحبا"]) {
+      const [cue] = h.hooks.parseSrt(one(text));
+      assert.equal(cue[source === "ar" ? "sourceText" : "targetText"], "مرحبا");
+      assert.equal(cue[source === "ar" ? "targetText" : "sourceText"], "Hello");
+    }
+  }
+  h.hooks.setLanguages("en", "ar");
+  let [cue] = h.hooks.parseSrt(one("Hello\nworld"));
+  assert.equal(cue.sourceText, "Hello\nworld");
+  assert.equal(cue.targetText, "");
+  h.hooks.setLanguages("ar", "en");
+  [cue] = h.hooks.parseSrt(one("مرحبا\nبكم"));
+  assert.equal(cue.sourceText, "مرحبا\nبكم");
+  assert.equal(cue.targetText, "");
+
+  const messy = "\uFEFF\u200F1\u200E\n0:00:01,5 --> 0:00:03.25 align:start position:0%\nمرحبا\nHello\n\n" +
+    "00:00:04,000  -->  00:00:05,000\nمرحبا\nHello";
+  const parsed = h.hooks.parseSrt(messy);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].start, 1.5);
+  assert.equal(parsed[0].end, 3.25);
+  assert.equal(parsed[1].sourceText, "مرحبا");
+});
+
+test("SRT pairs opposite-script cues with slightly offset timestamps", () => {
+  const h = createHarness();
+  const srt = `1\n00:00:00,000 --> 00:00:02,000\nمرحبا\n\n2\n00:00:00,150 --> 00:00:02,150\nHello`;
+  for (const [source, target] of [["ar", "en"], ["en", "ar"]]) {
+    h.hooks.setLanguages(source, target);
+    const cues = h.hooks.parseSrt(srt);
+    assert.equal(cues.length, 1);
+    assert.equal(cues[0].sourceText, source === "ar" ? "مرحبا" : "Hello");
+    assert.equal(cues[0].targetText, source === "ar" ? "Hello" : "مرحبا");
+  }
+  const overlap = `1\n00:00:00,000 --> 00:00:04,000\nمرحبا\n\n2\n00:00:01,000 --> 00:00:03,500\nHello`;
+  assert.equal(h.hooks.parseSrt(overlap).length, 1);
+});
+
+test("language swap re-parses raw SRT or flips legacy saved cues", () => {
+  const raw = "1\n00:00:00,000 --> 00:00:02,000\nمرحبا\nHello";
+  const h = createHarness();
+  h.hooks.setLanguages("ar", "en");
+  h.hooks.loadManualSrt(raw);
+  assert.equal(h.hooks.currentCues()[0].sourceText, "مرحبا");
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), sourceLang: "en", targetLang: "ar" });
+  assert.equal(h.hooks.currentCues()[0].sourceText, "Hello");
+  assert.equal(h.hooks.currentCues()[0].targetText, "مرحبا");
+
+  const legacy = createHarness();
+  legacy.hooks.setLanguages("ar", "en");
+  legacy.hooks.loadManualSrt("", [{ start: 0, end: 2, sourceText: "مرحبا", targetText: "Hello" }]);
+  legacy.changeSettings({ ...legacy.hooks.settingsSnapshot(), sourceLang: "en", targetLang: "ar" });
+  assert.equal(legacy.hooks.currentCues()[0].sourceText, "Hello");
+  assert.equal(legacy.hooks.currentCues()[0].targetText, "مرحبا");
 });
 
 test("Arabic clause punctuation splits cues at both duration thresholds", () => {
