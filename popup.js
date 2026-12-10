@@ -63,6 +63,7 @@ let transcriptRequestVersion = 0;
 let transcriptAppliedVersion = 0;
 let transcriptVideoId = "";
 let transcriptCues = [];
+let transcriptMetadata = null;
 let transcriptItems = [];
 let transcriptActiveCueIdx = -1;
 let transcriptFeedbackSignature = "";
@@ -90,6 +91,7 @@ const els = {
   videoCacheStatus: document.getElementById("videoCacheStatus"),
   transcriptCard: document.getElementById("transcriptCard"),
   transcriptProgress: document.getElementById("transcriptProgress"),
+  downloadTranscriptBtn: document.getElementById("downloadTranscriptBtn"),
   transcriptFeedback: document.getElementById("transcriptFeedback"),
   transcriptList: document.getElementById("transcriptList"),
   dubMode: document.getElementById("dubMode"),
@@ -387,6 +389,8 @@ function formatTranscriptTime(time) {
 function showTranscriptEmpty(message) {
   transcriptVideoId = "";
   transcriptCues = [];
+  transcriptMetadata = null;
+  els.downloadTranscriptBtn.disabled = true;
   transcriptItems = [];
   transcriptActiveCueIdx = -1;
   els.transcriptProgress.textContent = "0/0 translated";
@@ -394,6 +398,46 @@ function showTranscriptEmpty(message) {
   empty.className = "transcript-empty";
   empty.textContent = message;
   els.transcriptList.replaceChildren(empty);
+}
+
+function downloadTranscript() {
+  if (!transcriptMetadata || !transcriptVideoId || transcriptCues.length === 0) return;
+  const { title, channel, sourceLang, targetLang } = transcriptMetadata;
+  const header = [
+    `Title: ${title || transcriptVideoId}`,
+    `Video ID: ${transcriptVideoId}`,
+    ...(channel ? [`Channel: ${channel}`] : []),
+    ...((sourceLang || targetLang) ? [`Languages: ${sourceLang || "?"} -> ${targetLang || "?"}`] : [])
+  ];
+  const entries = transcriptCues.map((cue, index) => {
+    const time = Number.isFinite(cue.start) ? cue.start : 0;
+    const number = Number.isInteger(cue.index) ? cue.index + 1 : index + 1;
+    return `[${formatTranscriptTime(time)}] #${number}\n${cue.sourceText || ""}\n${cue.targetText || ""}`;
+  });
+  const name = (title || transcriptVideoId).replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+    .replace(/[. ]+$/g, "").trim().slice(0, 120) || "video";
+  let url;
+  let link;
+  try {
+    const blob = new Blob([[...header, "", entries.join("\n\n")].join("\n")], {
+      type: "text/plain;charset=utf-8"
+    });
+    url = URL.createObjectURL(blob);
+    link = document.createElement("a");
+    link.href = url;
+    link.download = `${name}-transcript.txt`;
+    document.body.appendChild(link);
+    link.click();
+    const downloadUrl = url;
+    setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+    url = null;
+  } catch (error) {
+    console.error("Failed to download transcript:", error);
+    showStatus(`Transcript download failed: ${error.message}`, true);
+  } finally {
+    link?.remove();
+    if (url) URL.revokeObjectURL(url);
+  }
 }
 
 async function retryTranscriptAction(type) {
@@ -513,6 +557,13 @@ function renderTranscript(payload) {
     transcriptActiveCueIdx !== payload.activeCueIdx;
   transcriptVideoId = payload.videoId;
   transcriptCues = cues;
+  transcriptMetadata = {
+    title: typeof payload.title === "string" ? payload.title.trim() : "",
+    channel: typeof payload.channel === "string" ? payload.channel.trim() : "",
+    sourceLang: typeof payload.sourceLang === "string" ? payload.sourceLang : "",
+    targetLang: typeof payload.targetLang === "string" ? payload.targetLang : ""
+  };
+  els.downloadTranscriptBtn.disabled = false;
   transcriptActiveCueIdx = payload.activeCueIdx;
   const rtl = /^(ar|he|fa|ur)(-|$)/i.test(payload.targetLang || "");
   const sourceRtl = /^(ar|he|fa|ur)(-|$)/i.test(payload.sourceLang || "");
@@ -883,6 +934,8 @@ function switchVoiceForTargetLanguage() {
 }
 
 function bindEvents() {
+  els.downloadTranscriptBtn.disabled = !transcriptVideoId || transcriptCues.length === 0;
+  els.downloadTranscriptBtn.addEventListener("click", downloadTranscript);
   browser.storage.onChanged?.addListener((changes, area) => {
     if (area !== "local" || !changes.settings) return;
     const saved = changes.settings.newValue || {};
@@ -894,9 +947,13 @@ function bindEvents() {
     state.hudMinimized = saved.hudMinimized === true;
   });
   if (isSidebar) {
-    browser.tabs?.onActivated?.addListener(() => refreshSidebarTarget());
+    browser.tabs?.onActivated?.addListener(() => {
+      showTranscriptEmpty("Loading transcript…");
+      return refreshSidebarTarget();
+    });
     browser.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
       if (tabId === activeTabId && (changeInfo.url || changeInfo.status === "complete")) {
+        if (changeInfo.url) showTranscriptEmpty("Loading transcript…");
         refreshSidebarTarget();
       }
     });

@@ -173,6 +173,17 @@ main.disabled {
   letter-spacing: normal;
 }
 
+.transcript-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+.transcript-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .transcript-list {
   max-height: 240px;
   overflow-y: auto;

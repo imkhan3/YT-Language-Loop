@@ -72,6 +72,11 @@ function createHarness(options = {}) {
   const pageRequests = [];
   const runtimeMessages = [];
   const storageWrites = [];
+  const copied = [];
+  const copyTimers = new Map();
+  let selectedTextarea;
+  let clipboardWriter = async text => { copied.push(text); };
+  let clipboardFallbackOk = true;
   let openSettings = async () => ({ ok: true });
   let storageError = null;
   let mobile = Boolean(options.mobile);
@@ -147,7 +152,16 @@ function createHarness(options = {}) {
     readyState: "loading",
     head: { appendChild() {} },
     documentElement,
-    createElement() { return options.player ? new PlayerElement() : {}; },
+    createElement(tag) {
+      const element = options.player ? new PlayerElement() : {};
+      if (tag === "textarea") element.select = () => { selectedTextarea = element; };
+      return element;
+    },
+    execCommand(command) {
+      if (command !== "copy" || !clipboardFallbackOk) return false;
+      copied.push(selectedTextarea.value);
+      return true;
+    },
     addEventListener() {},
     getElementById(id) { return id === "movie_player" ? player : null; },
     querySelector() { return video; },
@@ -220,6 +234,7 @@ function createHarness(options = {}) {
     browser,
     document,
     window,
+    navigator: { clipboard: { writeText: text => clipboardWriter(text) } },
     console,
     structuredClone,
     btoa: text => Buffer.from(text, "binary").toString("base64"),
@@ -227,9 +242,10 @@ function createHarness(options = {}) {
       const id = ++timerId;
       if (delay === 600) queueMicrotask(callback);
       if (delay === 20000) timers.set(id, callback);
+      if (delay === 1500) copyTimers.set(id, callback);
       return id;
     },
-    clearTimeout(id) { timers.delete(id); },
+    clearTimeout(id) { timers.delete(id); copyTimers.delete(id); },
     setInterval() { return 1; },
     clearInterval() {}
   };
@@ -257,6 +273,9 @@ function createHarness(options = {}) {
           scheduleTranslationBatches();
         },
         setTranslationKey(key) { ttsSettings.geminiApiKey = key; },
+        setVerifiedCaps(caps) {
+          verifiedCaps = { videoId: currentVideoId, sourceLang: settings.sourceLang, targetLang: settings.targetLang, caps };
+        },
         setBlock(index) { currentBlockIdx = index; },
         disableLoop() { loopActive = false; },
         setDubEnabled() { ttsSettings.dubMode = "force"; ttsSettings.azureKey = "key"; },
@@ -266,6 +285,14 @@ function createHarness(options = {}) {
           ttsSettings.dubMode = "force";
           ttsSettings.azureKey = "key";
         },
+        playPhrase(audioTime) {
+          activeDubGroup = buildDubPhraseGroups(blocks[0])[0];
+          dubAudio.paused = false;
+          dubAudio.ended = false;
+          dubAudio.duration = 2;
+          dubAudio.currentTime = audioTime;
+        },
+        setVideoMetadata(title, channel) { videoMetadata = { title, channel }; },
         addDubAudio(index) {
           const cue = cues[index];
           dubAudioUrls.set(makeDubCueKey(cue, index, cueTargetText(cue)), "blob:cue" + index);
@@ -317,6 +344,7 @@ function createHarness(options = {}) {
     pageRequests,
     runtimeMessages,
     storageWrites,
+    copied,
     audios,
     video,
     window,
@@ -343,6 +371,13 @@ function createHarness(options = {}) {
       pending.forEach(callback => callback());
     },
     retryTimerCount() { return timers.size; },
+    setClipboardWriter(fn) { clipboardWriter = fn; },
+    setClipboardFallbackOk(value) { clipboardFallbackOk = value; },
+    runCopyTimers() {
+      const pending = Array.from(copyTimers.values());
+      copyTimers.clear();
+      pending.forEach(callback => callback());
+    },
     setCachedVideo(value) { cachedVideo = value; },
     changeSettings(value) { storageListener({ settings: { newValue: value } }, "local"); },
     changeTts(value) { storageListener({ ttsSettings: { newValue: value } }, "local"); },
@@ -484,6 +519,88 @@ test("subtitle overlay sets direction on both lines", () => {
   h.hooks.renderCustomSubtitle();
   assert.equal(source.dir, "ltr");
   assert.equal(target.dir, "rtl");
+});
+
+test("HUD Copy copies the active bilingual cue on desktop and mobile without bubbling", async () => {
+  for (const mobile of [false, true]) {
+    const h = createHarness({ player: true, mobile });
+    h.hooks.seed("video1", [
+      { start: 0, end: 1, sourceText: " source ", targetText: " target " }
+    ]);
+    h.hooks.setEnabled(true);
+    const root = h.queryAll("#yt-lang-loop-hud")[0];
+    const actions = root.children.find(child => child.className === "ytll-actions");
+    const copy = actions.children.find(child => child.title === "Copy current bilingual subtitle");
+    let bubbled = 0;
+    root.addEventListener("click", () => { bubbled++; });
+    await copy.dispatchBubbling("click");
+    assert.deepEqual(h.copied, ["target\nsource"]);
+    assert.equal(copy.textContent, "Copied!");
+    assert.equal(bubbled, 0);
+    assert.equal(copy.className, undefined);
+    h.runCopyTimers();
+    assert.equal(copy.textContent, "Copy");
+  }
+});
+
+test("HUD Copy follows the active phrase cue rather than the video clock", async () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [
+    { start: 0, end: 1, sourceText: "first", targetText: "one" },
+    { start: 1, end: 2, sourceText: "second", targetText: "two" }
+  ]);
+  h.hooks.prepareDub();
+  h.hooks.playPhrase(1.9);
+  h.video.currentTime = 0.1;
+  const root = h.queryAll("#yt-lang-loop-hud")[0];
+  const copy = root.children.find(child => child.className === "ytll-actions")
+    .children.find(child => child.title === "Copy current bilingual subtitle");
+  await copy.dispatch("click");
+  assert.deepEqual(h.copied, ["two\nsecond"]);
+});
+
+test("HUD Copy reports empty cues and uses a fallback when clipboard access fails", async () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "", targetText: "" }]);
+  const root = h.queryAll("#yt-lang-loop-hud")[0];
+  const copy = root.children.find(child => child.className === "ytll-actions")
+    .children.find(child => child.title === "Copy current bilingual subtitle");
+  await copy.dispatch("click");
+  assert.equal(copy.textContent, "No sub");
+  h.video.currentTime = 5;
+  await copy.dispatch("click");
+  assert.equal(copy.textContent, "No sub");
+  assert.deepEqual(h.copied, []);
+  h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "source only", targetText: "" }]);
+  h.video.currentTime = 0;
+  h.setClipboardWriter(async () => { throw new Error("Document is not focused"); });
+  await copy.dispatch("click");
+  assert.equal(copy.textContent, "Copied!");
+  assert.deepEqual(h.copied, ["source only"]);
+  h.setClipboardFallbackOk(false);
+  await copy.dispatch("click");
+  assert.equal(copy.textContent, "Copy failed");
+  h.runCopyTimers();
+  assert.equal(copy.textContent, "Copy");
+});
+
+test("HUD Copy ignores stale clipboard completions after another click", async () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "first", targetText: "" }]);
+  const root = h.queryAll("#yt-lang-loop-hud")[0];
+  const copy = root.children.find(child => child.className === "ytll-actions")
+    .children.find(child => child.title === "Copy current bilingual subtitle");
+  let finish;
+  h.setClipboardWriter(() => new Promise(resolve => { finish = resolve; }));
+  const pending = copy.dispatch("click");
+  h.video.currentTime = 5;
+  await copy.dispatch("click");
+  assert.equal(copy.textContent, "No sub");
+  finish();
+  await pending;
+  assert.equal(copy.textContent, "No sub");
+  h.runCopyTimers();
+  assert.equal(copy.textContent, "Copy");
 });
 
 test("layout-only settings update subtitle scale and mobile positions without restarting playback", async () => {
@@ -731,39 +848,38 @@ test("translation requests carry duration and sentence continuity hints", async 
     [[0.5, true], [1, false], [0.5, false]]);
 });
 
-test("translation waits for capabilities in auto and off modes, but force bypasses them", async () => {
+test("subtitle translation runs independently of dubbing mode and native audio", async () => {
   for (const mode of ["auto", "off"]) {
-    for (const hasTargetAudio of [true, false]) {
+    for (const caps of [null, { audioTrackCount: 2, hasTargetAudio: true }]) {
       const h = createHarness({ unresolvedCaps: true });
-      let finish;
       let requests = 0;
-      h.setCapabilities(() => new Promise(resolve => { finish = resolve; }));
       h.setTranslate(() => {
         requests++;
         return Promise.resolve({ ok: true, translations: { 0: "translated" } });
       });
       h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "hello", targetText: "" }]);
+      if (caps) h.hooks.setVerifiedCaps(caps);
       h.changeTts({ dubMode: mode, geminiApiKey: "test-key" });
       h.hooks.enableTranslation();
-      assert.equal(requests, 0);
-      assert.equal(h.pageRequests.filter(request => request.action === "GET_CAPABILITIES").length, 1);
-      finish({ audioTrackCount: 2, hasTargetAudio });
       await new Promise(resolve => setImmediate(resolve));
-      assert.equal(requests, hasTargetAudio ? 0 : 1);
-      if (hasTargetAudio) {
-        h.changeTts({ dubMode: "force", geminiApiKey: "test-key" });
-        assert.equal(requests, 1);
-      }
+      assert.equal(requests, 1);
+      assert.equal(h.hooks.currentCues()[0].targetText, "translated");
     }
   }
-  const h = createHarness({ unresolvedCaps: true });
-  let requests = 0;
-  h.setTranslate(() => { requests++; return new Promise(() => {}); });
-  h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "hello", targetText: "" }]);
-  h.hooks.setDubEnabled();
+});
+
+test("removing the LLM key starts YouTube caption fallback with dubbing off", async () => {
+  const h = createHarness();
+  h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "source", targetText: "" }]);
+  h.hooks.disableLoop();
+  h.setTranslate(() => new Promise(() => {}));
+  h.setPageResult({ ok: true, srt: "1\n00:00:00,000 --> 00:00:01,000\nsource\n\n" +
+    "2\n00:00:00,000 --> 00:00:01,000\ntranslated\n" });
   h.hooks.enableTranslation();
-  assert.equal(requests, 1);
-  assert.equal(h.pageRequests.some(request => request.action === "GET_CAPABILITIES"), false);
+  h.changeTts({ dubMode: "off" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.pageRequests.some(request => request.action === "GENERATE_BILINGUAL_SRT"), true);
+  assert.equal(h.hooks.currentCues()[0].targetText, "translated");
 });
 
 test("captured timedtext only populates the configured source language", async () => {
@@ -980,9 +1096,10 @@ test("cached target-only captions retain a missing-source status", async () => {
 test("publishes and returns transcript snapshots, including empty navigation state", async () => {
   const h = createHarness();
   h.video.currentTime = 2.5;
+  h.hooks.setVideoMetadata("A title", "A channel");
   h.hooks.seed("video1", structuredClone(sampleCues));
   const expected = {
-    ok: true, videoId: "video1", sourceLang: "en", targetLang: "ar",
+    ok: true, videoId: "video1", title: "A title", channel: "A channel", sourceLang: "en", targetLang: "ar",
     subtitlesPerLoop: 5, currentBlockIdx: 0, activeCueIdx: 1, translatedCount: 1,
     translationError: "", translationNotice: "", captionLoadError: "", dubError: "",
     cues: sampleCues.map((cue, index) => ({ index, ...cue }))
@@ -993,6 +1110,8 @@ test("publishes and returns transcript snapshots, including empty navigation sta
   h.window.location.href = "https://www.youtube.com/";
   const empty = await h.message({ type: "YTLL_GET_TRANSCRIPT" });
   assert.equal(empty.videoId, "");
+  assert.equal(empty.title, "");
+  assert.equal(empty.channel, "");
   assert.equal(empty.activeCueIdx, -1);
   assert.equal(empty.translatedCount, 0);
   assert.deepEqual(plain(empty.cues), []);

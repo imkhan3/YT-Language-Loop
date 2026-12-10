@@ -808,23 +808,41 @@ test("capability responses from a previous video cannot start prefetch on the ne
   assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), false);
 });
 
-test("native target audio prevents generated caption requests until dubbing is forced", async () => {
+test("native target audio skips TTS but not YouTube subtitle generation", async () => {
+  for (const mode of ["auto", "off"]) {
+    const h = createHarness();
+    const cues = [{ start: 0, end: 1, sourceText: "source", targetText: "" }];
+    h.hooks.setup({ playbacks: passes }, { dubMode: mode, azureKey: "key" }, cues);
+    const caps = { audioTrackCount: 2, hasTargetAudio: true };
+    h.setPageHandler((_payload, action) => Promise.resolve(action === "GET_CAPABILITIES"
+      ? caps
+      : action === "GENERATE_BILINGUAL_SRT"
+        ? { ok: true, srt: "1\n00:00:00,000 --> 00:00:01,000\nsource\n\n" +
+          "2\n00:00:00,000 --> 00:00:01,000\ntranslated\n" }
+        : { audioRes: { ok: true }, subRes: { ok: true }, caps }));
+    h.hooks.ensureDubPrefetchForCurrentBlock();
+    await new Promise(resolve => setImmediate(resolve));
+    await h.hooks.generateBilingualCuesForDubbing(cues);
+    assert.equal(h.sent.some(message => message.action === "GENERATE_BILINGUAL_SRT"), true);
+    assert.equal(cues[0].targetText, "translated");
+    assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), false);
+  }
+});
+
+test("native target audio skips TTS while LLM subtitle translation runs", async () => {
   const h = createHarness();
   const cues = [{ start: 0, end: 1, sourceText: "source", targetText: "" }];
-  h.hooks.setup({ playbacks: passes }, { dubMode: "auto", azureKey: "key" }, cues);
-  let finish;
-  h.setPageHandler((payload, action) => action === "GET_CAPABILITIES"
-    ? new Promise(resolve => { finish = resolve; })
-    : new Promise(() => {}));
+  h.hooks.setup({ playbacks: passes }, { dubMode: "auto", azureKey: "key", geminiApiKey: "key" }, cues);
+  h.setPageHandler(async () => ({ audioTrackCount: 2, hasTargetAudio: true }));
+  h.setRuntimeHandler(async message => message.type === "YTLL_TRANSLATE_BATCH"
+    ? { ok: true, translations: { 0: "translated" } } : { ok: true });
+  h.hooks.ensureDubPrefetchForCurrentBlock();
+  await new Promise(resolve => setImmediate(resolve));
   await h.hooks.generateBilingualCuesForDubbing(cues);
-  assert.equal(h.sent.some(message => message.action === "GENERATE_BILINGUAL_SRT"), false);
-  finish({ audioTrackCount: 2, hasTargetAudio: true });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(h.sent.some(message => message.action === "GENERATE_BILINGUAL_SRT"), false);
-  h.changeTts({ dubMode: "force", azureKey: "key" });
-  h.hooks.generateBilingualCuesForDubbing(cues);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(h.sent.some(message => message.action === "GENERATE_BILINGUAL_SRT"), true);
+  assert.equal(h.sent.some(message => message.type === "YTLL_TRANSLATE_BATCH"), true);
+  assert.equal(h.sent.some(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH"), false);
+  assert.equal(cues[0].targetText, "translated");
 });
 
 test("ready APPLY_PASS capabilities unblock AI dubbing despite the capability retry lock", async () => {

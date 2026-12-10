@@ -38,6 +38,9 @@ function createHarness(initialStored = {}, initialize = false, options = {}) {
   const elements = new Map();
   const sent = [];
   const writes = [];
+  const downloads = [];
+  const revokedUrls = [];
+  const downloadTimers = [];
   const stored = structuredClone(initialStored);
   let onMessage;
   let onStorageChanged;
@@ -54,7 +57,17 @@ function createHarness(initialStored = {}, initialize = false, options = {}) {
       if (!elements.has(id)) elements.set(id, new Element());
       return elements.get(id);
     },
-    createElement() { return new Element(); },
+    createElement(tag) {
+      const element = new Element();
+      if (tag === "a") {
+        element.click = () => downloads.push({ href: element.href, filename: element.download });
+        element.remove = () => {
+          const index = document.body.children.indexOf(element);
+          if (index >= 0) document.body.children.splice(index, 1);
+        };
+      }
+      return element;
+    },
     createDocumentFragment() { return new Element(); }
   };
   const voiceOptions = fs.readFileSync(path.join(__dirname, "..", "popup.html"), "utf8")
@@ -95,11 +108,16 @@ function createHarness(initialStored = {}, initialize = false, options = {}) {
     browser,
     window: { addEventListener() {}, location: { search: options.search || "" } },
     URLSearchParams,
+    URL: {
+      createObjectURL(blob) { downloads.blob = blob; return "blob:transcript"; },
+      revokeObjectURL(url) { revokedUrls.push(url); }
+    },
+    Blob,
     console,
     structuredClone,
     setInterval(callback) { timer = callback; return 1; },
     clearInterval() { timer = null; },
-    setTimeout() { return 1; },
+    setTimeout(callback, delay) { if (delay === 1000) downloadTimers.push(callback); return 1; },
     clearTimeout() {}
   };
   if (options.withoutOptionalApis) {
@@ -124,6 +142,9 @@ function createHarness(initialStored = {}, initialize = false, options = {}) {
     sent,
     stored,
     writes,
+    downloads,
+    revokedUrls,
+    runDownloadTimers() { downloadTimers.splice(0).forEach(callback => callback()); },
     body: document.body,
     message: (payload, tabId) => onMessage(payload, { tab: { id: tabId } }),
     changeStoredSettings(value) { onStorageChanged({ settings: { newValue: value } }, "local"); },
@@ -163,6 +184,39 @@ test("phrase grouping defaults on and the popup saves and restores its choice", 
   const restored = createHarness({ ttsSettings: h.stored.ttsSettings }, true);
   await restored.hooks.init();
   assert.equal(restored.element("phraseGrouping").checked, false);
+});
+
+test("transcript download follows the latest cues, formats UTF-8 text, and clears when empty", async () => {
+  const h = createHarness();
+  const button = h.element("downloadTranscriptBtn");
+  assert.equal(button.disabled, true);
+  h.hooks.renderTranscript({
+    ...payload(), title: "Video: Lesson/One", channel: "Channel", sourceLang: "en", targetLang: "ar"
+  });
+  assert.equal(button.disabled, false);
+  button.dispatch("click");
+  assert.deepEqual(h.downloads.map(({ href, filename }) => ({ href, filename })), [{
+    href: "blob:transcript", filename: "Video_ Lesson_One-transcript.txt"
+  }]);
+  assert.equal(h.downloads.blob.type, "text/plain;charset=utf-8");
+  const text = await h.downloads.blob.text();
+  assert.match(text, /^Title: Video: Lesson\/One\nVideo ID: video1\nChannel: Channel\nLanguages: en -> ar\n\n/);
+  assert.match(text, /\[00:00\] #1\n<b>source<\/b>\ntranslated/);
+  assert.match(text, /\[01:05\] #2\nsecond\n/);
+  assert.deepEqual(h.revokedUrls, []);
+  h.runDownloadTimers();
+  assert.deepEqual(h.revokedUrls, ["blob:transcript"]);
+
+  h.hooks.renderTranscript({ ...payload(), title: "", sourceLang: "fr", targetLang: "ar" });
+  button.dispatch("click");
+  assert.equal(h.downloads.at(-1).filename, "video1-transcript.txt");
+  assert.match(await h.downloads.blob.text(), /Languages: fr -> ar/);
+  h.hooks.renderTranscript({ ...payload(), cues: [], translatedCount: 0 });
+  assert.equal(button.disabled, true);
+  button.dispatch("click");
+  assert.equal(h.downloads.length, 2);
+  h.hooks.renderTranscript({ ...payload(), videoId: "" });
+  assert.equal(button.disabled, true);
 });
 
 test("Groq settings persist, normalize, and are sent to the test action", async () => {
@@ -225,6 +279,25 @@ test("sidebar follows the active tab and refreshes when its URL changes", async 
   h.updateTab(42, { status: "complete" });
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(h.sent.slice(afterUrl).some(message => message.id === 42 && message.type === "YTLL_GET_TRANSCRIPT"));
+});
+
+test("sidebar disables transcript download while switching tabs", async () => {
+  const h = createHarness({}, true, { search: "?sidebar=1" });
+  h.setGetTranscript(async id => ({ ...payload(), videoId: `video${id}` }));
+  await h.hooks.init();
+  assert.equal(h.element("downloadTranscriptBtn").disabled, false);
+  let finishQuery;
+  let queries = 0;
+  h.setQuery(() => ++queries === 1
+    ? new Promise(resolve => { finishQuery = resolve; })
+    : Promise.resolve([{ id: 42 }]));
+  const switching = h.activate(42);
+  assert.equal(h.element("downloadTranscriptBtn").disabled, true);
+  finishQuery([{ id: 42 }]);
+  await switching;
+  assert.equal(h.element("downloadTranscriptBtn").disabled, false);
+  h.element("downloadTranscriptBtn").dispatch("click");
+  assert.equal(h.downloads.at(-1).filename, "video42-transcript.txt");
 });
 
 test("a stale active-tab query cannot retarget the sidebar after a tab switch", async () => {

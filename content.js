@@ -102,7 +102,6 @@
   let verifiedCaps = null;
   let capsRequest = null;
   let capsRetryAfter = 0;
-  let pendingGeneratedCaptions = false;
   let lastAppliedPassConfig = null;
   let lastAppliedPassResult = null;
   let lastPlayerAudio = null;
@@ -149,6 +148,7 @@
     nextBtn: null,
     prevCueBtn: null,
     nextCueBtn: null,
+    copyBtn: null,
     loadSrtBtn: null,
     clearSrtBtn: null,
     mobileTabBtn: null,
@@ -1276,9 +1276,7 @@
         capsRetryAfter = Date.now() + retryMs;
         setTimeout(() => {
           if (videoId === currentVideoId && settings.enabled) {
-            scheduleTranslationBatches();
             ensureDubPrefetchForCurrentBlock();
-            if (pendingGeneratedCaptions) generateBilingualCuesForDubbing(cues);
           }
         }, retryMs);
         return;
@@ -1291,12 +1289,7 @@
       lastAppliedPassConfig = null;
       if (currentPassResult) currentPassResult = { ...currentPassResult, caps };
       syncDubActivation(currentPassResult);
-      scheduleTranslationBatches();
       ensureDubPrefetchForCurrentBlock();
-      if (pendingGeneratedCaptions) {
-        pendingGeneratedCaptions = false;
-        generateBilingualCuesForDubbing(cues);
-      }
     });
   }
 
@@ -1424,11 +1417,6 @@
   async function generateBilingualCuesForDubbing(cuesToCheck) {
     if (!settings.enabled || usingSrt || !currentVideoId || !cuesToCheck.some(cueNeedsGeneratedTranslation)) return;
     if (!humanTargetsReady()) return;
-    if (!aiWorkAllowed()) {
-      if (!resolvedAiCapabilities()) pendingGeneratedCaptions = true;
-      return;
-    }
-
     if (hasLlmTranslationKey()) {
       scheduleTranslationBatches();
       return;
@@ -1521,7 +1509,6 @@
       return;
     }
     if (!humanTargetsReady()) return;
-    if (!aiWorkAllowed()) return;
 
     const currentBlock = blocks[currentBlockIdx];
     if (!currentBlock) return;
@@ -1561,10 +1548,6 @@
     translationRunning = true;
     try {
       while (translationQueue.length > 0) {
-        if (!aiWorkAllowed()) {
-          translationQueue = [];
-          break;
-        }
         const batch = translationQueue.shift();
         if (translationInFlight.has(batch.id)) continue;
         if (translationFailedBatches.has(batch.id)) continue;
@@ -2865,6 +2848,8 @@
     return {
       ok: true,
       videoId: currentVideoId,
+      title: videoMetadata.title || "",
+      channel: videoMetadata.channel || "",
       sourceLang: settings.sourceLang,
       targetLang: settings.targetLang,
       subtitlesPerLoop: settings.subtitlesPerLoop || 5,
@@ -2921,6 +2906,45 @@
     return usingSrt || cues.length > 0;
   }
 
+  function activeSubtitleCueIndex(video) {
+    if (!video) return -1;
+    let cueIdx = findCueIndexForTime(video.currentTime);
+    if (shouldUseAiDub() && activeDubGroup?.cueIndices.length > 1 &&
+        !dubAudio.paused && !dubAudio.ended && Number.isFinite(dubAudio.duration) && dubAudio.duration > 0) {
+      cueIdx = phraseCueAtAudioTime(activeDubGroup, dubAudio);
+    }
+    return cueIdx;
+  }
+
+  async function copySubtitleText(text) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+    } catch (error) {
+      console.warn("[YT Lang Loop] Clipboard API unavailable; trying the document clipboard:", error);
+    }
+
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.cssText = "position:fixed;left:-9999px;top:0";
+    const previousFocus = document.activeElement;
+    (document.body || document.documentElement).appendChild(textarea);
+    try {
+      textarea.select();
+      if (!document.execCommand("copy")) throw new Error("Clipboard copy was rejected.");
+    } finally {
+      textarea.remove();
+      try {
+        previousFocus?.focus?.();
+      } catch (error) {
+        console.warn("[YT Lang Loop] Could not restore focus after copying:", error);
+      }
+    }
+  }
+
   function renderCustomSubtitle() {
     if (!hud.subtitleOverlay) return;
 
@@ -2944,11 +2968,7 @@
       return;
     }
 
-    let cueIdx = findCueIndexForTime(video.currentTime);
-    if (shouldUseAiDub() && activeDubGroup?.cueIndices.length > 1 &&
-        !dubAudio.paused && !dubAudio.ended && Number.isFinite(dubAudio.duration) && dubAudio.duration > 0) {
-      cueIdx = phraseCueAtAudioTime(activeDubGroup, dubAudio);
-    }
+    const cueIdx = activeSubtitleCueIndex(video);
     const segment = cueIdx >= 0 ? cues[cueIdx] : null;
     const targetText =
       segment && (subMode === "target" || subMode === "both") ? segment.targetText : "";
@@ -3312,6 +3332,36 @@
     nextCueBtn.title = "Next subtitle";
     nextCueBtn.setAttribute("aria-label", nextCueBtn.title);
 
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.textContent = "Copy";
+    copyBtn.title = "Copy current bilingual subtitle";
+    let copyResetTimer = null;
+    let copyRequest = 0;
+    copyBtn.addEventListener("click", async event => {
+      event.stopPropagation();
+      clearTimeout(copyResetTimer);
+      const request = ++copyRequest;
+      const cue = cues[activeSubtitleCueIndex(getVideoElement())];
+      const text = [cue?.targetText, cue?.sourceText]
+        .filter(line => typeof line === "string" && line.trim())
+        .map(line => line.trim())
+        .join("\n");
+      let label = "No sub";
+      if (text) {
+        try {
+          await copySubtitleText(text);
+          label = "Copied!";
+        } catch (error) {
+          console.error("[YT Lang Loop] Failed to copy subtitle:", error);
+          label = "Copy failed";
+        }
+      }
+      if (request !== copyRequest) return;
+      copyBtn.textContent = label;
+      copyResetTimer = setTimeout(() => { copyBtn.textContent = "Copy"; }, 1500);
+    });
+
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
     toggleBtn.className = "ytll-toggle";
@@ -3446,6 +3496,7 @@
     actions.appendChild(nextBtn);
     actions.appendChild(prevCueBtn);
     actions.appendChild(nextCueBtn);
+    actions.appendChild(copyBtn);
     actions.appendChild(toggleBtn);
     actions.appendChild(loadSrtBtn);
     actions.appendChild(clearSrtBtn);
@@ -3512,6 +3563,7 @@
       nextBtn,
       prevCueBtn,
       nextCueBtn,
+      copyBtn,
       loadSrtBtn,
       clearSrtBtn,
       mobileTabBtn,
@@ -3922,7 +3974,6 @@
       verifiedCaps = null;
       capsRequest = null;
       capsRetryAfter = 0;
-      pendingGeneratedCaptions = false;
       lastAppliedPassConfig = null;
       lastAppliedPassResult = null;
       lastPlayerAudio = null;
@@ -3975,7 +4026,6 @@
     verifiedCaps = null;
     capsRequest = null;
     capsRetryAfter = 0;
-    pendingGeneratedCaptions = false;
     lastAppliedPassConfig = null;
     lastAppliedPassResult = null;
     lastPlayerAudio = null;
@@ -4195,6 +4245,8 @@
         return {
           ...buildTranscriptPayload(),
           videoId: "",
+          title: "",
+          channel: "",
           currentBlockIdx: 0,
           activeCueIdx: -1,
           translatedCount: 0,
@@ -4334,6 +4386,7 @@
         ttsSettings.groqModel !== previousTts.groqModel;
       if (geminiSettingsChanged) {
         resetTranslationState();
+        if (!hasLlmTranslationKey()) generatedCueAttemptVideoId = "";
         notifyTranscriptUpdated();
       }
       lastMissingKeyNotice = "";
@@ -4346,7 +4399,7 @@
         clearDubFeedback();
       }
       if (!changes.settings) {
-        if (geminiSettingsChanged || dubModeChanged) scheduleTranslationBatches();
+        if (geminiSettingsChanged || dubModeChanged) generateBilingualCuesForDubbing(cues);
         const caps = lastKnownCaps?.videoId === currentVideoId ? lastKnownCaps.caps : null;
         const currentConfig = getPassConfig(currentPassIdx);
         const needsAudioRestore = settings.enabled && loopActive &&
@@ -4402,7 +4455,6 @@
       verifiedCaps = null;
       capsRequest = null;
       capsRetryAfter = 0;
-      pendingGeneratedCaptions = false;
     }
     if (languagesChanged && usingSrt && !usingGeneratedSrt) {
       reprocessManualSrt(prevSource, prevTarget);
@@ -4450,7 +4502,7 @@
     }
 
     if ((geminiSettingsChanged || dubModeChanged) && !languagesChanged) {
-      scheduleTranslationBatches();
+      generateBilingualCuesForDubbing(cues);
     }
     if (changes.ttsSettings && !languagesChanged) syncDubActivation(currentPassResult);
 
