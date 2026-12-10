@@ -16,6 +16,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
     caps: { audioTrackCount: 1, hasTargetAudio: false }
   });
   let runtimeHandler = async () => ({ ok: true });
+  let storedSettings = {};
   let decoderRate;
   const audios = [];
   const intervals = new Map();
@@ -115,7 +116,10 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
       }
     },
     storage: {
-      local: { async get() { return {}; } },
+      local: {
+        async get() { return structuredClone(storedSettings); },
+        async set(value) { Object.assign(storedSettings, structuredClone(value)); }
+      },
       onChanged: { addListener(listener) { storageListener = listener; } }
     }
   };
@@ -183,7 +187,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
           waitingForDubBuffer = waitBuffer;
           syncLoopTickerState();
         },
-        normalizeTtsSettings, getActiveAzureVoice,
+        normalizeTtsSettings, getActiveAzureVoice, loadSettings,
         setNormalizedTts(value) { ttsSettings = normalizeTtsSettings(value); },
         setManualSrt(value) { usingSrt = value; },
         addUrl(index, url) {
@@ -247,6 +251,8 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
     message(message) { return messageListener(message); },
     setPageHandler(handler) { pageHandler = handler; },
     setRuntimeHandler(handler) { runtimeHandler = handler; },
+    setStoredSettings(value) { storedSettings = structuredClone(value); },
+    getStoredSettings() { return structuredClone(storedSettings); },
     changeTts(value) { storageListener({ ttsSettings: { newValue: value } }, "local"); },
     changeSettings(value) { storageListener({ settings: { newValue: value } }, "local"); },
     changeBoth(settings, tts) {
@@ -595,6 +601,152 @@ test("dub synthesis requests use the effective per-language voice", async () => 
   await h.message({ type: "YTLL_TTS_CACHE_CLEARED" });
   const request = h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH");
   assert.equal(request.voice, "en-US-AndrewNeural");
+});
+
+test("rotated voices match the target language, stay locked, and change on navigation", async () => {
+  const arabicVoices = [
+    "ar-EG-SalmaNeural", "ar-EG-ShakirNeural", "ar-SA-ZariyahNeural", "ar-SA-HamedNeural",
+    "ar-AE-FatimaNeural", "ar-AE-HamdanNeural", "ar-JO-SanaNeural", "ar-JO-TaimNeural",
+    "ar-LB-LaylaNeural", "ar-LB-RamiNeural", "ar-MA-MounaNeural", "ar-MA-JamalNeural"
+  ];
+  const englishVoices = [
+    "en-US-JennyNeural", "en-US-GuyNeural", "en-US-AriaNeural", "en-US-DavisNeural",
+    "en-GB-SoniaNeural", "en-GB-RyanNeural", "en-AU-NatashaNeural", "en-AU-WilliamNeural"
+  ];
+  const h = createHarness();
+  assert.equal(h.hooks.normalizeTtsSettings({}).autoRotateVoice, false);
+  assert.equal(h.hooks.normalizeTtsSettings({ autoRotateVoice: "true" }).autoRotateVoice, false);
+  h.hooks.setup({ enabled: false, targetLang: "ar" }, {
+    autoRotateVoice: true
+  }, [{ start: 0, end: 2, sourceText: "Hi", targetText: "مرحبا" }]);
+  const first = h.hooks.getActiveAzureVoice();
+  assert.ok(arabicVoices.includes(first));
+  assert.equal(h.hooks.getActiveAzureVoice(), first);
+  h.window.location.href = "https://www.youtube.com/watch?v=video2";
+  await h.hooks.initForCurrentVideo();
+  const second = h.hooks.getActiveAzureVoice();
+  assert.ok(arabicVoices.includes(second));
+  assert.notEqual(second, first);
+  h.hooks.setManualSrt(true);
+  h.changeSettings({ enabled: false, sourceLang: "ar", targetLang: "en-US" });
+  const english = h.hooks.getActiveAzureVoice();
+  assert.ok(englishVoices.includes(english));
+  assert.equal(h.hooks.getActiveAzureVoice(), english);
+});
+
+test("English rotated voice is reported in status and sent for synthesis", async () => {
+  const h = createHarness();
+  h.hooks.setup({ targetLang: "en", playbacks: passes }, {
+    dubMode: "force", azureKey: "key", autoRotateVoice: true
+  }, [{ start: 0, end: 2, sourceText: "مرحبا", targetText: "Hello" }]);
+  const status = await h.message({ type: "YTLL_GET_VIDEO_STATUS" });
+  assert.match(status.activeDubVoice, /^en-/);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.hooks.ensureDubPrefetchForCurrentBlock();
+  assert.equal(h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH").voice,
+    status.activeDubVoice);
+});
+
+test("rotation history survives reload and unsupported languages use the configured voice", async () => {
+  const first = createHarness();
+  first.hooks.setup({ enabled: false, targetLang: "ar" }, {
+    autoRotateVoice: true
+  }, []);
+  const previous = first.hooks.getActiveAzureVoice();
+  await new Promise(resolve => setImmediate(resolve));
+  const stored = first.getStoredSettings();
+  assert.equal(stored.lastRotatedVoiceByLang.ar, previous);
+
+  const reloaded = createHarness();
+  reloaded.setStoredSettings({
+    ...stored,
+    settings: { enabled: false, targetLang: "ar" },
+    ttsSettings: { autoRotateVoice: true }
+  });
+  await reloaded.hooks.loadSettings();
+  await reloaded.hooks.initForCurrentVideo();
+  assert.notEqual(reloaded.hooks.getActiveAzureVoice(), previous);
+
+  const otherLanguage = createHarness();
+  otherLanguage.hooks.setup({ targetLang: "fr" }, {
+    autoRotateVoice: true, azureVoice: "fr-FR-DeniseNeural"
+  }, []);
+  assert.equal(otherLanguage.hooks.getActiveAzureVoice(), "fr-FR-DeniseNeural");
+});
+
+test("shuffle changes the locked voice, invalidates audio, and prefetches immediately", async () => {
+  const h = createHarness();
+  h.hooks.setup({ targetLang: "ar", playbacks: passes }, {
+    dubMode: "force", azureKey: "key", autoRotateVoice: true
+  }, [{ start: 0, end: 2, sourceText: "Hi", targetText: "مرحبا" }]);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  const oldVoice = h.hooks.getActiveAzureVoice();
+  h.hooks.addUrl(0, "blob:old-voice");
+  const result = await h.message({ type: "YTLL_SHUFFLE_DUB_VOICE" });
+  assert.equal(result.ok, true);
+  assert.notEqual(result.voice, oldVoice);
+  assert.equal(result.voice, h.hooks.getActiveAzureVoice());
+  assert.deepEqual(h.revokedUrls, ["blob:old-voice"]);
+  const request = h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH");
+  assert.equal(request.voice, result.voice);
+});
+
+test("shuffle starts new prefetches even when both old requests are still pending", async () => {
+  const h = createHarness();
+  const cues = Array.from({ length: 10 }, (_, index) => ({
+    start: index * 2, end: index * 2 + 1, sourceText: `source ${index}`, targetText: `target ${index}`
+  }));
+  h.hooks.setup({ targetLang: "en", playbacks: passes }, {
+    dubMode: "force", azureKey: "key", autoRotateVoice: true, phraseGrouping: false
+  }, cues);
+  const pending = [];
+  h.setRuntimeHandler(message => new Promise(resolve => pending.push({ message, resolve })));
+  h.hooks.ensureDubPrefetchForCurrentBlock();
+  assert.equal(pending.length, 2);
+  const oldVoice = pending[0].message.voice;
+  const shuffled = await h.message({ type: "YTLL_SHUFFLE_DUB_VOICE" });
+  assert.notEqual(shuffled.voice, oldVoice);
+  assert.equal(pending.length, 4);
+  assert.equal(pending[2].message.voice, shuffled.voice);
+  for (const request of pending.slice(0, 2)) {
+    request.resolve({ ok: true, cachedItems: request.message.items.map(item => ({
+      clientKey: item.key, audioBase64: "AQI=", mimeType: "audio/wav"
+    })) });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.hasUrl(0), false);
+  pending[2].resolve({ ok: true, cachedItems: pending[2].message.items.map(item => ({
+    clientKey: item.key, audioBase64: "AQI=", mimeType: "audio/wav"
+  })) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.hasUrl(0), true);
+});
+
+test("enabling or disabling rotation clears cached audio and uses the selected voice", () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" },
+    [{ start: 0, end: 2, sourceText: "Hi", targetText: "مرحبا" }]);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.hooks.addUrl(0, "blob:manual");
+  h.changeTts({ dubMode: "force", azureKey: "key", autoRotateVoice: true });
+  assert.deepEqual(h.revokedUrls, ["blob:manual"]);
+  const rotated = h.hooks.getActiveAzureVoice();
+  assert.equal(h.sent.find(message => message.type === "YTLL_TTS_SYNTHESIZE_BATCH").voice, rotated);
+  h.hooks.addUrl(0, "blob:rotated");
+  h.changeTts({ dubMode: "force", azureKey: "key", autoRotateVoice: false });
+  assert.deepEqual(h.revokedUrls, ["blob:manual", "blob:rotated"]);
+  assert.equal(h.hooks.getActiveAzureVoice(), "ar-SA-HamedNeural");
+});
+
+test("changing rotation resumes playback paused for dub buffering", () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" },
+    [{ start: 0, end: 2, sourceText: "Hi", targetText: "مرحبا" }]);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.hooks.setTickerState("video1", true, true, false, true);
+  h.changeTts({ dubMode: "force", azureKey: "key", autoRotateVoice: true });
+  assert.equal(h.video.paused, false);
+  assert.equal(h.video.playCount, 1);
 });
 
 test("Arabic phrase synthesis uses the compatible voice instead of a stale English voice", () => {

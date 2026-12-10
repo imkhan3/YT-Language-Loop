@@ -10,6 +10,12 @@ const GEMINI_FALLBACK_MODELS = [
 ];
 const GEMINI_MAX_ATTEMPTS_PER_MODEL = 3;
 const geminiCooldowns = new Map();
+const DEFAULT_TTS_SETTINGS = {
+  azureKey: "",
+  azureRegion: "eastus",
+  azureVoice: "ar-SA-HamedNeural",
+  autoRotateVoice: false
+};
 
 class GeminiRequestError extends Error {
   constructor(message, category, retryAfterMs = 0) {
@@ -710,10 +716,11 @@ function fromBase64(base64) {
 
 async function getTtsSettings() {
   const stored = await browser.storage.local.get("ttsSettings");
-  return stored.ttsSettings || {
-    azureKey: "",
-    azureRegion: "eastus",
-    azureVoice: "ar-SA-HamedNeural"
+  return {
+    ...DEFAULT_TTS_SETTINGS,
+    ...stored.ttsSettings,
+    autoRotateVoice: typeof stored.ttsSettings?.autoRotateVoice === "boolean"
+      ? stored.ttsSettings.autoRotateVoice : DEFAULT_TTS_SETTINGS.autoRotateVoice
   };
 }
 
@@ -776,7 +783,7 @@ async function synthesizeCached(text, voice, forceRefresh, segments = null) {
 async function synthesizeBatchCached(items, voice) {
   const generation = audioCacheGeneration;
   const settings = await getTtsSettings();
-  const selectedVoice = voice || settings.azureVoice;
+  const selectedVoice = (typeof voice === "string" && voice.trim()) || settings.azureVoice;
   validateVoice(selectedVoice);
   const voiceName = selectedVoice.trim();
 

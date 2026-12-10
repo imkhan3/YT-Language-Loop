@@ -28,15 +28,30 @@
     azureKey: "",
     azureRegion: "eastus",
     azureVoice: "ar-SA-HamedNeural",
+    autoRotateVoice: false,
     overflowBehavior: "speedup",
     phraseGrouping: true,
     dubVolume: 1.0
   };
   const TRANSLATION_BATCH_SIZE = 25;
+  const DUB_VOICE_POOLS = {
+    ar: [
+      "ar-EG-SalmaNeural", "ar-EG-ShakirNeural", "ar-SA-ZariyahNeural", "ar-SA-HamedNeural",
+      "ar-AE-FatimaNeural", "ar-AE-HamdanNeural", "ar-JO-SanaNeural", "ar-JO-TaimNeural",
+      "ar-LB-LaylaNeural", "ar-LB-RamiNeural", "ar-MA-MounaNeural", "ar-MA-JamalNeural"
+    ],
+    en: [
+      "en-US-JennyNeural", "en-US-GuyNeural", "en-US-AriaNeural", "en-US-DavisNeural",
+      "en-GB-SoniaNeural", "en-GB-RyanNeural", "en-AU-NatashaNeural", "en-AU-WilliamNeural"
+    ]
+  };
 
   let settings = structuredClone(DEFAULT_SETTINGS);
   let ttsSettings = { ...DEFAULT_TTS_SETTINGS };
   let currentVideoId = "";
+  let activeVideoDubVoice = "";
+  const lastRotatedVoiceByLang = {};
+  let voiceRotationSavePromise = Promise.resolve();
   let cues = [];
   let blocks = [];
   let videoMetadata = { title: "", channel: "" };
@@ -199,6 +214,7 @@
       console.error("[YT Lang Loop] Failed to load caption languages:", err);
     }
     const previousVoice = getActiveAzureVoice();
+    if (settings.targetLang !== targetLang) activeVideoDubVoice = "";
     settings.sourceLang = sourceLang;
     settings.targetLang = targetLang;
     if (previousVoice !== getActiveAzureVoice()) {
@@ -1144,6 +1160,7 @@
     dubFailedCueKeys.clear();
     dubDesiredCueKeys.clear();
     dubPrefetchQueue = [];
+    dubPrefetchRunning = 0;
     dubPrefetchSignature = "";
   }
 
@@ -1683,7 +1700,7 @@
     return DEFAULT_TTS_SETTINGS.azureVoice;
   }
 
-  function getActiveAzureVoice() {
+  function getConfiguredAzureVoice() {
     const voices = ttsSettings.voicesByLang;
     const languageVoice = voices && Object.prototype.hasOwnProperty.call(voices, settings.targetLang)
       ? voices[settings.targetLang]
@@ -1693,6 +1710,26 @@
     }
     if (languageVoice && !isVoiceIncompatibleWithTarget(languageVoice, settings.targetLang)) return languageVoice;
     return defaultVoiceForTargetLang(settings.targetLang);
+  }
+
+  function pickDubVoiceForVideo(targetLang, { forceNew = false } = {}) {
+    const baseLang = typeof targetLang === "string" ? targetLang.toLowerCase().split("-")[0] : "";
+    const pool = DUB_VOICE_POOLS[baseLang];
+    if (!ttsSettings.autoRotateVoice || !pool) return getConfiguredAzureVoice();
+    if (activeVideoDubVoice && !forceNew) return activeVideoDubVoice;
+    const choices = pool.filter(voice => voice !== lastRotatedVoiceByLang[baseLang] &&
+      (!forceNew || voice !== activeVideoDubVoice));
+    activeVideoDubVoice = choices[Math.floor(Math.random() * choices.length)];
+    lastRotatedVoiceByLang[baseLang] = activeVideoDubVoice;
+    const savedVoices = { ...lastRotatedVoiceByLang };
+    voiceRotationSavePromise = voiceRotationSavePromise
+      .then(() => browser.storage.local.set({ lastRotatedVoiceByLang: savedVoices }))
+      .catch(error => console.error("[YT Lang Loop] Failed to save voice rotation history:", error));
+    return activeVideoDubVoice;
+  }
+
+  function getActiveAzureVoice() {
+    return currentVideoId ? pickDubVoiceForVideo(settings.targetLang) : getConfiguredAzureVoice();
   }
 
   function makeDubCueKey(cue, cueIdx, text) {
@@ -2064,14 +2101,17 @@
       if (batch.length === 0) break;
 
       dubPrefetchRunning += 1;
+      const generation = dubCacheGeneration;
       const request = prefetchDubBatch(batch).finally(() => {
         for (const entry of batch) {
           if (dubPrefetchInFlight.get(entry.key) === request) {
             dubPrefetchInFlight.delete(entry.key);
           }
         }
-        dubPrefetchRunning -= 1;
-        pumpDubPrefetchQueue();
+        if (generation === dubCacheGeneration) {
+          dubPrefetchRunning -= 1;
+          pumpDubPrefetchQueue();
+        }
       });
       for (const entry of batch) dubPrefetchInFlight.set(entry.key, request);
     }
@@ -3952,7 +3992,10 @@
 
   async function initForCurrentVideo() {
     const videoId = getVideoIdFromUrl();
-    if (videoId !== currentVideoId) resetTranslationState();
+    if (videoId !== currentVideoId) {
+      activeVideoDubVoice = "";
+      resetTranslationState();
+    }
     if (!videoId) {
       const previousVideo = getVideoElement();
       setDubMuteActive(false, getVideoElement(), null, false);
@@ -4141,6 +4184,8 @@
       azureRegion: typeof stored.azureRegion === "string" ? stored.azureRegion : DEFAULT_TTS_SETTINGS.azureRegion,
       azureVoice: typeof stored.azureVoice === "string" ? stored.azureVoice :
         voicesByLang ? "" : DEFAULT_TTS_SETTINGS.azureVoice,
+      autoRotateVoice: typeof stored.autoRotateVoice === "boolean"
+        ? stored.autoRotateVoice : DEFAULT_TTS_SETTINGS.autoRotateVoice,
       ...(voicesByLang ? { voicesByLang } : {}),
       overflowBehavior: ["speedup", "pause"].includes(stored.overflowBehavior)
         ? stored.overflowBehavior
@@ -4156,11 +4201,15 @@
 
   async function loadSettings() {
     try {
-      const stored = await browser.storage.local.get(["settings", "ttsSettings"]);
+      const stored = await browser.storage.local.get(["settings", "ttsSettings", "lastRotatedVoiceByLang"]);
       if (stored.settings) {
         settings = { ...structuredClone(DEFAULT_SETTINGS), ...stored.settings };
       }
       ttsSettings = normalizeTtsSettings(stored.ttsSettings);
+      for (const [language, pool] of Object.entries(DUB_VOICE_POOLS)) {
+        const voice = stored.lastRotatedVoiceByLang?.[language];
+        if (pool.includes(voice)) lastRotatedVoiceByLang[language] = voice;
+      }
     } catch (err) {
       console.error("[YT Lang Loop] Failed to load extension settings:", err);
     }
@@ -4240,6 +4289,16 @@
       if (shouldPrefetchAiDub()) ensureDubPrefetchForCurrentBlock();
       return { ok: true };
     }
+    if (message?.type === "YTLL_SHUFFLE_DUB_VOICE") {
+      if (!currentVideoId || getVideoIdFromUrl() !== currentVideoId) {
+        return { ok: false, reason: "Open a YouTube video before shuffling the voice." };
+      }
+      const voice = pickDubVoiceForVideo(settings.targetLang, { forceNew: true });
+      stopDubPlayback(true);
+      clearDubAudioUrls();
+      ensureDubPrefetchForCurrentBlock();
+      return { ok: true, voice };
+    }
     if (message?.type === "YTLL_GET_TRANSCRIPT") {
       if (!getVideoIdFromUrl()) {
         return {
@@ -4303,7 +4362,8 @@
         translationError: "",
         translationNotice: "",
         captionLoadError: "",
-        dubError: ""
+        dubError: "",
+        activeDubVoice: ""
       };
     }
 
@@ -4333,6 +4393,7 @@
       translationNotice: sameLanguages ? translationNotice : "",
       captionLoadError: sameLanguages ? captionLoadError : "",
       dubError: sameLanguages && dubFeedbackIsError ? dubFeedback : "",
+      activeDubVoice: sameVideo ? getActiveAzureVoice() : "",
       cueCount: statusCues.length,
       translatedCount: statusCues.filter(cue =>
         typeof cue.targetText === "string" && cue.targetText.trim()
@@ -4352,6 +4413,7 @@
       // Check if only dubVolume and/or overflowBehavior changed
       const onlySafeSettingsChanged = 
         previousTts.azureVoice === newTtsSettings.azureVoice &&
+        previousTts.autoRotateVoice === newTtsSettings.autoRotateVoice &&
         JSON.stringify(previousTts.voicesByLang) === JSON.stringify(newTtsSettings.voicesByLang) &&
         previousTts.phraseGrouping === newTtsSettings.phraseGrouping &&
         previousTts.azureKey === newTtsSettings.azureKey &&
@@ -4379,6 +4441,8 @@
       const previousGeminiKey = previousTts.geminiApiKey;
       const previousGeminiModel = previousTts.geminiModel;
       ttsSettings = newTtsSettings;
+      const rotationChanged = previousTts.autoRotateVoice !== ttsSettings.autoRotateVoice;
+      if (rotationChanged) activeVideoDubVoice = "";
       dubModeChanged = previousTts.dubMode !== ttsSettings.dubMode;
       geminiSettingsChanged = ttsSettings.geminiApiKey !== previousGeminiKey ||
         ttsSettings.geminiModel !== previousGeminiModel ||
@@ -4391,8 +4455,8 @@
       }
       lastMissingKeyNotice = "";
       const groupingChanged = previousTts.phraseGrouping !== ttsSettings.phraseGrouping;
-      stopDubPlayback(groupingChanged);
-      if (previousVoice !== getActiveAzureVoice() || groupingChanged) clearDubAudioUrls();
+      stopDubPlayback(groupingChanged || rotationChanged);
+      if (rotationChanged || previousVoice !== getActiveAzureVoice() || groupingChanged) clearDubAudioUrls();
       if (dubFeedbackIsError && (previousVoice !== getActiveAzureVoice() ||
           previousTts.azureKey !== ttsSettings.azureKey || previousTts.azureRegion !== ttsSettings.azureRegion ||
           previousTts.dubMode !== ttsSettings.dubMode)) {
@@ -4432,6 +4496,7 @@
     const previousVoice = getActiveAzureVoice();
 
     settings = newSettings;
+    if (settings.targetLang !== prevTarget) activeVideoDubVoice = "";
     if (previousVoice !== getActiveAzureVoice()) {
       stopDubPlayback();
       clearDubAudioUrls();

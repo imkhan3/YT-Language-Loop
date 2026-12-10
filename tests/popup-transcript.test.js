@@ -51,6 +51,7 @@ function createHarness(initialStored = {}, initialize = false, options = {}) {
   let timer = null;
   let onGetTranscript = async () => ({ ok: true, videoId: "", cues: [] });
   let onGetVideoStatus = async () => ({ ok: true, stored: false });
+  let onShuffleVoice = async () => ({ ok: true, voice: "ar-EG-SalmaNeural" });
   const document = {
     body: new Element(),
     getElementById(id) {
@@ -99,6 +100,7 @@ function createHarness(initialStored = {}, initialize = false, options = {}) {
         sent.push({ id, ...message });
         if (message.type === "YTLL_GET_TRANSCRIPT") return onGetTranscript(id);
         if (message.type === "YTLL_GET_VIDEO_STATUS") return onGetVideoStatus(id);
+        if (message.type === "YTLL_SHUFFLE_DUB_VOICE") return onShuffleVoice(id);
         return { ok: true };
       }
     }
@@ -153,6 +155,7 @@ function createHarness(initialStored = {}, initialize = false, options = {}) {
     setQuery(fn) { queryTabs = fn; },
     setGetTranscript(fn) { onGetTranscript = fn; },
     setGetVideoStatus(fn) { onGetVideoStatus = fn; },
+    setShuffleVoice(fn) { onShuffleVoice = fn; },
     hasTimer: () => timer !== null
   };
 }
@@ -184,6 +187,27 @@ test("phrase grouping defaults on and the popup saves and restores its choice", 
   const restored = createHarness({ ttsSettings: h.stored.ttsSettings }, true);
   await restored.hooks.init();
   assert.equal(restored.element("phraseGrouping").checked, false);
+});
+
+test("voice rotation persists and the active tab can shuffle its displayed voice", async () => {
+  const h = createHarness({}, true);
+  h.setGetVideoStatus(async () => ({ ok: true, videoId: "video1", activeDubVoice: "ar-SA-HamedNeural" }));
+  await h.hooks.init();
+  assert.equal(h.element("ttsAutoRotateVoice").checked, false);
+  assert.equal(h.element("activeDubVoiceLabel").textContent, "Active voice: ar-SA-HamedNeural");
+  assert.equal(h.element("shuffleVoiceBtn").disabled, true);
+  h.element("ttsAutoRotateVoice").checked = true;
+  await h.element("ttsAutoRotateVoice").dispatch("change");
+  assert.equal(h.stored.ttsSettings.autoRotateVoice, true);
+  assert.equal(h.element("shuffleVoiceBtn").disabled, false);
+  await h.element("shuffleVoiceBtn").dispatch("click");
+  assert.equal(h.sent.find(item => item.type === "YTLL_SHUFFLE_DUB_VOICE").id, 7);
+  assert.equal(h.element("activeDubVoiceLabel").textContent, "Active voice: ar-EG-SalmaNeural");
+
+  const restored = createHarness({ ttsSettings: h.stored.ttsSettings }, true);
+  await restored.hooks.init();
+  assert.equal(restored.element("ttsAutoRotateVoice").checked, true);
+  assert.equal(restored.element("shuffleVoiceBtn").disabled, true);
 });
 
 test("transcript download follows the latest cues, formats UTF-8 text, and clears when empty", async () => {

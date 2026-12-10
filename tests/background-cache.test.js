@@ -161,7 +161,7 @@ for (const failure of ["timeout", "429", "503", "network"]) {
     const result = await h.message({ type: "YTLL_TRANSLATE", text: "hello" });
     assert.equal(result.ok, true);
     assert.equal(result.translatedText, "from groq");
-    assert.equal(result.usedModel, "qwen/qwen3.8-27b");
+    assert.equal(result.usedModel, "groq/qwen3.8-27b");
     assert.equal(result.fallbackFrom, "gemini-3.8-flash");
     assert.equal(requests.filter(url => !url.includes("api.groq.com")).length,
       failure === "503" ? 2 : failure === "network" ? 3 : 1);
@@ -215,7 +215,7 @@ test("503 Retry-After skips the model and Groq handles the batch", async () => {
   const result = await h.message({ type: "YTLL_TRANSLATE_BATCH", items: [
     { index: 0, text: "first" }, { index: 1, text: "second" }
   ] });
-  assert.equal(result.usedModel, "qwen/qwen3.8-27b");
+  assert.equal(result.usedModel, "groq/qwen3.8-27b");
   assert.equal(result.fallbackFrom, "gemini-3.8-flash");
   assert.equal(result.translations[1], "two");
   assert.equal(geminiCalls, 1);
@@ -579,6 +579,32 @@ test("audio batches read all cache keys together", async () => {
   assert.equal(result.cachedItems.length, 2);
   assert.equal(result.cachedItems[1].clientKey, "b");
   assert.equal(h.calls.audioGetBatch, 1);
+});
+
+test("batch voice overrides select synthesis and separate audio cache entries", async () => {
+  const requests = [];
+  const h = createHarness(async (_url, options) => {
+    requests.push(options.body);
+    return { ok: true, async arrayBuffer() { return Uint8Array.from([1, 2]).buffer; } };
+  });
+  const items = [{ key: "a", text: "Hello" }];
+  for (const voice of ["en-US-JennyNeural", "en-US-GuyNeural", "en-US-JennyNeural", "  "]) {
+    const result = await h.message({ type: "YTLL_TTS_SYNTHESIZE_BATCH", voice, items });
+    assert.equal(result.ok, true);
+  }
+  assert.equal(requests.length, 3);
+  assert.match(requests[0], /name="en-US-JennyNeural"/);
+  assert.match(requests[1], /name="en-US-GuyNeural"/);
+  assert.match(requests[2], /name="ar-SA-HamedNeural"/);
+  for (const voice of ["en-US-JennyNeural", "en-US-GuyNeural", "ar-SA-HamedNeural"]) {
+    assert.equal(h.audio.has(await h.hooks.createCacheKey(voice, "Hello")), true);
+  }
+  const batch = await h.message({
+    type: "YTLL_TTS_SYNTHESIZE_BATCH", voice: "en-GB-RyanNeural",
+    items: [{ key: "b", text: "First" }, { key: "c", text: "Second" }]
+  });
+  assert.equal(batch.ok, true);
+  assert.match(requests[3], /name="en-GB-RyanNeural"/);
 });
 
 test("phrase synthesis and cache puts use normalized segments and distinguish pauses", async () => {

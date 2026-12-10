@@ -39,6 +39,7 @@ const DEFAULT_TTS_SETTINGS = {
   azureKey: "",
   azureRegion: "eastus",
   azureVoice: "ar-SA-HamedNeural",
+  autoRotateVoice: false,
   voicesByLang: { ar: "ar-SA-HamedNeural", en: "en-US-AndrewNeural" },
   overflowBehavior: "speedup",
   phraseGrouping: true,
@@ -106,6 +107,9 @@ const els = {
   azureKey: document.getElementById("azureKey"),
   azureRegion: document.getElementById("azureRegion"),
   azureVoice: document.getElementById("azureVoice"),
+  ttsAutoRotateVoice: document.getElementById("ttsAutoRotateVoice"),
+  activeDubVoiceLabel: document.getElementById("activeDubVoiceLabel"),
+  shuffleVoiceBtn: document.getElementById("shuffleVoiceBtn"),
   customAzureVoice: document.getElementById("customAzureVoice"),
   overflowBehavior: document.getElementById("overflowBehavior"),
   phraseGrouping: document.getElementById("phraseGrouping"),
@@ -237,6 +241,7 @@ function updateTtsSettingsFromForm() {
     azureKey: els.azureKey.value,
     azureRegion: els.azureRegion.value.trim() || DEFAULT_TTS_SETTINGS.azureRegion,
     azureVoice,
+    autoRotateVoice: els.ttsAutoRotateVoice.checked,
     voicesByLang: { ...ttsSettings.voicesByLang, [state.targetLang]: azureVoice },
     overflowBehavior: els.overflowBehavior.value,
     phraseGrouping: els.phraseGrouping.checked,
@@ -265,6 +270,7 @@ function syncTtsFormFromSettings() {
   els.groqModel.value = ttsSettings.groqModel;
   els.azureKey.value = ttsSettings.azureKey;
   els.azureRegion.value = ttsSettings.azureRegion;
+  els.ttsAutoRotateVoice.checked = ttsSettings.autoRotateVoice;
   els.overflowBehavior.value = ttsSettings.overflowBehavior;
   els.phraseGrouping.checked = ttsSettings.phraseGrouping;
   els.dubVolume.value = ttsSettings.dubVolume;
@@ -631,6 +637,7 @@ async function refreshVideoCacheStatus() {
     if (request !== videoCacheStatusRequest) return;
     if (tabId === null) {
       els.videoCacheStatus.textContent = "Video cache: No active tab";
+      updateActiveDubVoice("");
       return;
     }
     const result = await browser.tabs.sendMessage(tabId, {
@@ -642,6 +649,7 @@ async function refreshVideoCacheStatus() {
     if (!result?.ok) {
       throw new Error(result?.reason || "Could not read video cache status.");
     }
+    updateActiveDubVoice(result.activeDubVoice || "");
     let status;
     if (result.usingSrt) {
       status = `Video cache: SRT: ${result.cueCount} segments`;
@@ -657,6 +665,29 @@ async function refreshVideoCacheStatus() {
     if (request !== videoCacheStatusRequest) return;
     console.error("Failed to load video cache status:", err);
     els.videoCacheStatus.textContent = "Video cache: Status unavailable";
+    updateActiveDubVoice("");
+  }
+}
+
+function updateActiveDubVoice(voice) {
+  els.activeDubVoiceLabel.textContent = `Active voice: ${voice || "—"}`;
+  els.shuffleVoiceBtn.disabled = !voice || !ttsSettings.autoRotateVoice ||
+    !/^(ar|en)(-|$)/i.test(state.targetLang);
+}
+
+async function shuffleDubVoice() {
+  els.shuffleVoiceBtn.disabled = true;
+  ++videoCacheStatusRequest;
+  try {
+    const tabId = await getTargetTabId();
+    if (tabId === null) throw new Error("No active tab found.");
+    const result = await browser.tabs.sendMessage(tabId, { type: "YTLL_SHUFFLE_DUB_VOICE" });
+    if (!result?.ok || !result.voice) throw new Error(result?.reason || "Could not shuffle the voice.");
+    updateActiveDubVoice(result.voice);
+  } catch (error) {
+    console.error("Failed to shuffle voice:", error);
+    showStatus(`Voice shuffle failed: ${error.message}`, true);
+    await refreshVideoCacheStatus();
   }
 }
 
@@ -1072,6 +1103,10 @@ function bindEvents() {
   els.groqModel.addEventListener("change", () => saveTtsSettings());
   els.azureKey.addEventListener("change", () => saveTtsSettings());
   els.azureRegion.addEventListener("change", () => saveTtsSettings());
+  els.ttsAutoRotateVoice.addEventListener("change", async () => {
+    if (await saveTtsSettings()) await refreshVideoCacheStatus();
+  });
+  els.shuffleVoiceBtn.addEventListener("click", shuffleDubVoice);
   els.azureVoice.addEventListener("change", () => {
     els.customAzureVoice.hidden = els.azureVoice.value !== "custom";
     saveTtsSettings();
@@ -1158,6 +1193,8 @@ async function init() {
         azureVoice: (typeof prevTts.azureVoice === "string" && prevTts.azureVoice &&
           !isVoiceIncompatibleWithTarget(prevTts.azureVoice, state.targetLang) && prevTts.azureVoice) ||
           voicesByLang[state.targetLang] || DEFAULT_TTS_SETTINGS.azureVoice,
+        autoRotateVoice: typeof prevTts.autoRotateVoice === "boolean"
+          ? prevTts.autoRotateVoice : DEFAULT_TTS_SETTINGS.autoRotateVoice,
         voicesByLang,
         overflowBehavior: ["speedup", "pause"].includes(prevTts.overflowBehavior) ? prevTts.overflowBehavior : DEFAULT_TTS_SETTINGS.overflowBehavior,
         phraseGrouping: typeof prevTts.phraseGrouping === "boolean" ? prevTts.phraseGrouping : DEFAULT_TTS_SETTINGS.phraseGrouping,

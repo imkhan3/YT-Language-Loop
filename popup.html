@@ -119,15 +119,28 @@
           <input type="text" id="azureRegion" placeholder="eastus" autocomplete="off" />
         </div>
         <div class="field">
+          <label><input type="checkbox" id="ttsAutoRotateVoice" /> Auto-rotate voice per video (Arabic &amp; English)</label>
+        </div>
+        <div class="tts-actions active-dub-voice">
+          <span id="activeDubVoiceLabel" aria-live="polite">Active voice: —</span>
+          <button type="button" id="shuffleVoiceBtn" class="btn-secondary" disabled>Shuffle Voice</button>
+        </div>
+        <div class="field">
           <label for="azureVoice">TTS Voice</label>
           <select id="azureVoice">
             <optgroup label="Arabic">
+              <option value="ar-EG-SalmaNeural">Arabic (Egypt) - Salma</option>
+              <option value="ar-EG-ShakirNeural">Arabic (Egypt) - Shakir</option>
               <option value="ar-SA-HamedNeural">Arabic (Saudi Arabia) - Hamed</option>
               <option value="ar-SA-ZariyahNeural">Arabic (Saudi Arabia) - Zariyah</option>
               <option value="ar-AE-HamdanNeural">Arabic (UAE) - Hamdan</option>
               <option value="ar-AE-FatimaNeural">Arabic (UAE) - Fatima</option>
               <option value="ar-JO-TaimNeural">Arabic (Jordan) - Taim</option>
               <option value="ar-JO-SanaNeural">Arabic (Jordan) - Sana</option>
+              <option value="ar-LB-LaylaNeural">Arabic (Lebanon) - Layla</option>
+              <option value="ar-LB-RamiNeural">Arabic (Lebanon) - Rami</option>
+              <option value="ar-MA-MounaNeural">Arabic (Morocco) - Mouna</option>
+              <option value="ar-MA-JamalNeural">Arabic (Morocco) - Jamal</option>
             </optgroup>
             <optgroup label="English">
               <option value="en-US-AndrewNeural">English (US) - Andrew</option>
@@ -135,8 +148,13 @@
               <option value="en-US-BrianNeural">English (US) - Brian</option>
               <option value="en-US-EmmaNeural">English (US) - Emma</option>
               <option value="en-US-JennyNeural">English (US) - Jenny</option>
+              <option value="en-US-GuyNeural">English (US) - Guy</option>
+              <option value="en-US-AriaNeural">English (US) - Aria</option>
+              <option value="en-US-DavisNeural">English (US) - Davis</option>
               <option value="en-GB-RyanNeural">English (UK) - Ryan</option>
               <option value="en-GB-SoniaNeural">English (UK) - Sonia</option>
+              <option value="en-AU-NatashaNeural">English (Australia) - Natasha</option>
+              <option value="en-AU-WilliamNeural">English (Australia) - William</option>
               <option value="en-US-AndrewMultilingualNeural">English (US) - Andrew Multilingual</option>
             </optgroup>
             <option value="custom">Custom voice name…</option>

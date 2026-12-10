@@ -308,6 +308,16 @@ main.disabled {
   opacity: 0.65;
 }
 
+.active-dub-voice {
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.active-dub-voice button:disabled {
+  cursor: not-allowed;
+}
+
 .video-cache-status {
   padding: 5px 8px;
   border: 1px solid var(--border);
