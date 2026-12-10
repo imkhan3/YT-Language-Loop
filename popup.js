@@ -34,6 +34,8 @@ const DEFAULT_TTS_SETTINGS = {
   dubMode: "auto",
   geminiApiKey: "",
   geminiModel: "gemini-3.1-flash-lite",
+  groqApiKey: "",
+  groqModel: "llama-3.3-70b-versatile",
   azureKey: "",
   azureRegion: "eastus",
   azureVoice: "ar-SA-HamedNeural",
@@ -94,6 +96,9 @@ const els = {
   geminiApiKey: document.getElementById("geminiApiKey"),
   geminiModel: document.getElementById("geminiModel"),
   testGeminiBtn: document.getElementById("testGeminiBtn"),
+  groqApiKey: document.getElementById("groqApiKey"),
+  groqModel: document.getElementById("groqModel"),
+  testGroqBtn: document.getElementById("testGroqBtn"),
   clearTranslationCacheBtn: document.getElementById("clearTranslationCacheBtn"),
   clearVideoCacheBtn: document.getElementById("clearVideoCacheBtn"),
   azureKey: document.getElementById("azureKey"),
@@ -225,6 +230,8 @@ function updateTtsSettingsFromForm() {
     dubMode: els.dubMode.value,
     geminiApiKey: els.geminiApiKey.value,
     geminiModel: els.geminiModel.value.trim() || DEFAULT_TTS_SETTINGS.geminiModel,
+    groqApiKey: els.groqApiKey.value,
+    groqModel: els.groqModel.value.trim() || DEFAULT_TTS_SETTINGS.groqModel,
     azureKey: els.azureKey.value,
     azureRegion: els.azureRegion.value.trim() || DEFAULT_TTS_SETTINGS.azureRegion,
     azureVoice,
@@ -252,6 +259,8 @@ function syncTtsFormFromSettings() {
   els.dubMode.value = ttsSettings.dubMode;
   els.geminiApiKey.value = ttsSettings.geminiApiKey;
   els.geminiModel.value = ttsSettings.geminiModel;
+  els.groqApiKey.value = ttsSettings.groqApiKey;
+  els.groqModel.value = ttsSettings.groqModel;
   els.azureKey.value = ttsSettings.azureKey;
   els.azureRegion.value = ttsSettings.azureRegion;
   els.overflowBehavior.value = ttsSettings.overflowBehavior;
@@ -320,6 +329,26 @@ async function testGemini() {
     showStatus(`Gemini test failed: ${err.message}`, true);
   } finally {
     els.testGeminiBtn.disabled = false;
+  }
+}
+
+async function testGroq() {
+  els.testGroqBtn.disabled = true;
+  showStatus("Testing Groq…");
+  try {
+    if (!await saveTtsSettings(false)) throw new Error("Could not save Groq settings.");
+    const result = await browser.runtime.sendMessage({
+      type: "YTLL_GROQ_TEST",
+      groqApiKey: els.groqApiKey.value,
+      groqModel: els.groqModel.value.trim() || DEFAULT_TTS_SETTINGS.groqModel
+    });
+    if (!result || !result.ok) throw new Error(result?.reason || "Could not translate with Groq.");
+    showStatus("Groq translation works");
+  } catch (err) {
+    console.error("Groq test failed:", err);
+    showStatus(`Groq test failed: ${err.message}`, true);
+  } finally {
+    els.testGroqBtn.disabled = false;
   }
 }
 
@@ -982,6 +1011,8 @@ function bindEvents() {
   els.dubMode.addEventListener("change", () => saveTtsSettings());
   els.geminiApiKey.addEventListener("change", () => saveTtsSettings());
   els.geminiModel.addEventListener("change", () => saveTtsSettings());
+  els.groqApiKey.addEventListener("change", () => saveTtsSettings());
+  els.groqModel.addEventListener("change", () => saveTtsSettings());
   els.azureKey.addEventListener("change", () => saveTtsSettings());
   els.azureRegion.addEventListener("change", () => saveTtsSettings());
   els.azureVoice.addEventListener("change", () => {
@@ -997,6 +1028,7 @@ function bindEvents() {
   });
   els.dubVolume.addEventListener("change", () => saveTtsSettings());
   els.testGeminiBtn.addEventListener("click", testGemini);
+  els.testGroqBtn.addEventListener("click", testGroq);
   els.clearTranslationCacheBtn.addEventListener("click", clearTranslationCache);
   els.clearVideoCacheBtn.addEventListener("click", clearVideoCache);
   els.testVoiceBtn.addEventListener("click", testVoice);
@@ -1060,6 +1092,10 @@ async function init() {
         geminiModel: typeof prevTts.geminiModel === "string" && prevTts.geminiModel.trim()
           ? prevTts.geminiModel.trim()
           : DEFAULT_TTS_SETTINGS.geminiModel,
+        groqApiKey: typeof prevTts.groqApiKey === "string" ? prevTts.groqApiKey : DEFAULT_TTS_SETTINGS.groqApiKey,
+        groqModel: typeof prevTts.groqModel === "string" && prevTts.groqModel.trim()
+          ? prevTts.groqModel.trim()
+          : DEFAULT_TTS_SETTINGS.groqModel,
         azureKey: typeof prevTts.azureKey === "string" ? prevTts.azureKey : DEFAULT_TTS_SETTINGS.azureKey,
         azureRegion: typeof prevTts.azureRegion === "string" ? prevTts.azureRegion : DEFAULT_TTS_SETTINGS.azureRegion,
         azureVoice: (typeof prevTts.azureVoice === "string" && prevTts.azureVoice &&

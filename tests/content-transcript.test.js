@@ -1033,6 +1033,45 @@ test("incomplete responses stay failed until Gemini settings change and stale fa
   assert.deepEqual(plain(h.hooks.failedBatches()), []);
 });
 
+test("Groq-only settings schedule translations and changing Groq settings retries failures", async () => {
+  const h = createHarness();
+  let requests = 0;
+  h.setTranslate(async () => {
+    requests++;
+    return requests === 1
+      ? { ok: false, reason: "Groq unavailable" }
+      : { ok: true, translations: { 0: "translated" } };
+  });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "" }]);
+  h.hooks.setEnabled(true);
+  h.changeTts({ groqApiKey: "groq-key", groqModel: "model" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
+  assert.deepEqual(plain(h.hooks.failedBatches()), [0]);
+  h.changeTts({ groqApiKey: "groq-key", groqModel: "other-model" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 2);
+  assert.equal(h.hooks.currentCues()[0].targetText, "translated");
+  assert.deepEqual(plain(h.hooks.failedBatches()), []);
+});
+
+test("partial translations remain visible while the failure is reported", async () => {
+  const h = createHarness();
+  h.setTranslate(async () => ({
+    ok: true, translations: { 0: "translated" }, reason: "Provider unavailable"
+  }));
+  h.hooks.seed("video1", [
+    { start: 0, end: 2, sourceText: "first", targetText: "" },
+    { start: 2, end: 4, sourceText: "second", targetText: "" }
+  ]);
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.currentCues()[0].targetText, "translated");
+  assert.equal(h.hooks.currentCues()[1].targetText, "");
+  assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).translationError, "Provider unavailable");
+  assert.deepEqual(plain(h.hooks.failedBatches()), [0]);
+});
+
 test("language changes and caption reload clear translation failures", async () => {
   const h = createHarness();
   h.setTranslate(async () => ({ ok: false, reason: "translation failed" }));

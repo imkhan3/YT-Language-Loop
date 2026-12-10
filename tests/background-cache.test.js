@@ -5,7 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { webcrypto } = require("node:crypto");
 
-function createHarness(fetch, model = "test-model") {
+function createHarness(fetch, model = "test-model", extraSettings = {}, timerOptions = {}) {
   const translations = new Map();
   const audio = new Map();
   const delays = [];
@@ -16,15 +16,28 @@ function createHarness(fetch, model = "test-model") {
     crypto: webcrypto,
     TextEncoder,
     Uint8Array,
+    AbortController,
+    Date: timerOptions.Date || Date,
     fetch,
-    setTimeout(callback, delay) { delays.push(delay); queueMicrotask(callback); },
+    setTimeout(callback, delay) {
+      const timer = { canceled: false };
+      if (delay === 15000) {
+        if (timerOptions.fireTimeout) setImmediate(() => { if (!timer.canceled) callback(); });
+      } else {
+        delays.push(delay);
+        queueMicrotask(callback);
+      }
+      return timer;
+    },
+    clearTimeout(timer) { timer.canceled = true; },
     btoa: text => Buffer.from(text, "binary").toString("base64"),
     atob: text => Buffer.from(text, "base64").toString("binary"),
     browser: {
       storage: { local: { async get() {
         return { ttsSettings: {
           geminiApiKey: "test-key", geminiModel: model,
-          azureKey: "azure-key", azureRegion: "eastus", azureVoice: "ar-SA-HamedNeural"
+          azureKey: "azure-key", azureRegion: "eastus", azureVoice: "ar-SA-HamedNeural",
+          ...extraSettings
         } };
       } } },
       runtime: {
@@ -60,6 +73,10 @@ function geminiResponse(text) {
   return { ok: true, async json() { return { candidates: [{ content: { parts: [{ text }] } }] }; } };
 }
 
+function groqResponse(text) {
+  return { ok: true, async json() { return { choices: [{ message: { content: text } }] }; } };
+}
+
 function httpError(status) {
   return { ok: false, status, async text() { return `error ${status}`; } };
 }
@@ -86,6 +103,156 @@ test("Gemini fallback chains start at the configured model", () => {
   assert.deepEqual(Array.from(hooks.getModelFallbackChain("custom-model")), ["custom-model", ...defaults]);
 });
 
+test("translations are reused across providers while retaining language and context", async () => {
+  const settings = { groqApiKey: "groq-key" };
+  let calls = 0;
+  const { hooks, message } = createHarness(async () => { calls++; return geminiResponse("translated"); },
+    "gemini-3.8-flash", settings);
+  const request = { type: "YTLL_TRANSLATE", text: "hello", contextSentences: ["previous"] };
+  assert.equal((await message(request)).cached, false);
+  settings.geminiModel = "another-model";
+  assert.equal((await message(request)).cached, true);
+  settings.geminiApiKey = "";
+  const cached = await message(request);
+  assert.equal(cached.cached, true);
+  assert.equal(cached.translatedText, "translated");
+  assert.equal(calls, 1);
+  const key = await hooks.createTranslationCacheKey("hello", "en", "ar", ["previous"]);
+  assert.notEqual(key, await hooks.createTranslationCacheKey("hello", "en", "fr", ["previous"]));
+  assert.notEqual(key, await hooks.createTranslationCacheKey("hello", "en", "ar", ["other"]));
+});
+
+test("Groq works without Gemini and its test message uses the configured model", async () => {
+  const requests = [];
+  const h = createHarness(async (url, options) => {
+    requests.push({ url, options, body: JSON.parse(options.body) });
+    const prompt = requests.at(-1).body.messages[0].content;
+    return groqResponse(prompt.includes("JSON array")
+      ? '[{"id":0,"translation":"one"},{"id":1,"translation":"two"}]' : "translated");
+  }, "test-model", { geminiApiKey: "", groqApiKey: "groq-key", groqModel: "qwen/qwen3-32b" });
+  const single = await h.message({ type: "YTLL_TRANSLATE", text: "hello" });
+  assert.equal(single.usedModel, "groq/qwen/qwen3-32b");
+  assert.equal(single.fallbackFrom, null);
+  const batch = await h.message({ type: "YTLL_TRANSLATE_BATCH", items: [
+    { index: 4, text: "first" }, { index: 5, text: "second" }
+  ] });
+  assert.deepEqual(JSON.parse(JSON.stringify(batch.translations)), { 4: "one", 5: "two" });
+  const tested = await h.message({ type: "YTLL_GROQ_TEST", groqApiKey: "another-key", groqModel: "other-model" });
+  assert.equal(tested.translatedText, "translated");
+  assert.equal(requests.at(-1).body.model, "other-model");
+  assert.equal(requests.at(-1).options.headers.Authorization, "Bearer another-key");
+  assert.ok(requests.every(request => request.url === "https://api.groq.com/openai/v1/chat/completions"));
+  assert.ok(requests.every(request => request.body.temperature === 0.2));
+  assert.match(requests[1].body.messages[0].content, /Modern Standard Arabic/);
+});
+
+for (const failure of ["timeout", "429", "503", "network"]) {
+  test(`Gemini ${failure} falls back to Groq`, async () => {
+    const requests = [];
+    const h = createHarness(async (url, options) => {
+      requests.push(url);
+      if (url.includes("api.groq.com")) return groqResponse("from groq");
+      if (failure === "timeout") return new Promise((resolve, reject) => {
+        options.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+      });
+      if (failure === "network") throw new TypeError("disconnected");
+      return httpError(Number(failure));
+    }, "gemini-3.8-flash", { groqApiKey: "groq-key" }, { fireTimeout: failure === "timeout" });
+    const result = await h.message({ type: "YTLL_TRANSLATE", text: "hello" });
+    assert.equal(result.ok, true);
+    assert.equal(result.translatedText, "from groq");
+    assert.equal(result.usedModel, "groq/llama-3.3-70b-versatile");
+    assert.equal(result.fallbackFrom, "gemini-3.8-flash");
+    assert.equal(requests.filter(url => !url.includes("api.groq.com")).length,
+      failure === "503" ? 2 : failure === "network" ? 3 : 1);
+    const cached = await h.message({ type: "YTLL_TRANSLATE", text: "hello" });
+    assert.equal(cached.cached, true);
+    assert.equal(cached.usedModel, result.usedModel);
+  });
+}
+
+test("429 cooldown respects a capped Retry-After and skips that model for later batches", async () => {
+  let now = Date.now();
+  class Clock extends Date { static now() { return now; } }
+  let geminiCalls = 0;
+  const h = createHarness(async url => {
+    if (url.includes("api.groq.com")) return groqResponse("translated");
+    geminiCalls++;
+    return { ...httpError(429), headers: { get: () => "120" } };
+  }, "gemini-3.8-flash", { groqApiKey: "key" }, { Date: Clock });
+  for (const text of ["first", "second"]) {
+    assert.equal((await h.message({ type: "YTLL_TRANSLATE", text })).ok, true);
+  }
+  assert.equal(geminiCalls, 1);
+  now += 60001;
+  await h.message({ type: "YTLL_TRANSLATE", text: "third" });
+  assert.equal(geminiCalls, 2);
+});
+
+test("a stalled Gemini response body times out and falls back", async () => {
+  const h = createHarness(async (url, options) => {
+    if (url.includes("api.groq.com")) return groqResponse("from groq");
+    return { ok: true, json: () => new Promise((resolve, reject) => {
+      options.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    }) };
+  }, "gemini-3.8-flash", { groqApiKey: "key" }, { fireTimeout: true });
+  const result = await h.message({ type: "YTLL_TRANSLATE", text: "hello" });
+  assert.equal(result.translatedText, "from groq");
+  assert.equal(result.fallbackFrom, "gemini-3.8-flash");
+});
+
+test("503 Retry-After skips the model and Groq handles the batch", async () => {
+  let geminiCalls = 0;
+  let groqCalls = 0;
+  const h = createHarness(async url => {
+    if (url.includes("api.groq.com")) {
+      groqCalls++;
+      return groqResponse(groqCalls === 1 ? '[{"id":0,"translation":"one"}]' : "two");
+    }
+    geminiCalls++;
+    return { ...httpError(503), headers: { get: () => "20" } };
+  }, "gemini-3.8-flash", { groqApiKey: "key" });
+  const result = await h.message({ type: "YTLL_TRANSLATE_BATCH", items: [
+    { index: 0, text: "first" }, { index: 1, text: "second" }
+  ] });
+  assert.equal(result.usedModel, "groq/llama-3.3-70b-versatile");
+  assert.equal(result.fallbackFrom, "gemini-3.8-flash");
+  assert.equal(result.translations[1], "two");
+  assert.equal(geminiCalls, 1);
+  assert.equal(groqCalls, 2);
+  assert.deepEqual(h.delays, []);
+});
+
+test("fatal Gemini errors do not fall back to Groq", async () => {
+  let calls = 0;
+  const h = createHarness(async () => { calls++; return httpError(401); },
+    "gemini-3.8-flash", { groqApiKey: "key" });
+  const result = await h.message({ type: "YTLL_TRANSLATE", text: "hello" });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /HTTP 401/);
+  assert.equal(calls, 1);
+});
+
+test("partial batch translations survive and are cached when missing cue fails", async () => {
+  const h = createHarness(async (_url, options) => {
+    const body = JSON.parse(options.body);
+    return body.generationConfig.responseMimeType
+      ? geminiResponse('[{"id":0,"translation":"preserved"}]')
+      : httpError(401);
+  }, "gemini-3.8-flash");
+  const result = await h.message({ type: "YTLL_TRANSLATE_BATCH", items: [
+    { index: 2, text: "first" }, { index: 3, text: "second" }
+  ] });
+  assert.equal(result.ok, true);
+  assert.equal(result.translations[2], "preserved");
+  assert.equal(result.translations[3], undefined);
+  assert.match(result.reason, /HTTP 401/);
+  assert.equal(h.translations.size, 1);
+  const cached = await h.message({ type: "YTLL_TRANSLATE", text: "first" });
+  assert.equal(cached.cached, true);
+  assert.equal(cached.translatedText, "preserved");
+});
+
 test("single translation retries unavailable services, falls back, and caches the used model", async () => {
   const models = [];
   const primary = "gemini-3.1-flash-lite";
@@ -100,16 +267,16 @@ test("single translation retries unavailable services, falls back, and caches th
   assert.equal(result.usedModel, "gemini-3.8-flash");
   assert.equal(result.fallbackFrom, primary);
   assert.deepEqual(models, [
-    primary, primary, primary,
-    "gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite",
+    primary, primary,
+    "gemini-3.5-flash-lite", "gemini-3.5-flash-lite",
     "gemini-3.8-flash"
   ]);
-  assert.deepEqual(h.delays, [400, 800, 400, 800]);
+  assert.deepEqual(h.delays, [400, 400]);
   const cached = await h.message(message);
   assert.equal(cached.cached, true);
   assert.equal(cached.usedModel, "gemini-3.8-flash");
   assert.equal(cached.fallbackFrom, primary);
-  assert.equal(models.length, 7);
+  assert.equal(models.length, 5);
 });
 
 test("404 skips a model while authentication and invalid requests fail immediately", async () => {
@@ -166,10 +333,10 @@ test("retryable response body failures are retried and all-model HTTP failures a
   assert.equal(response.ok, false);
   assert.match(response.reason, /gemini-3\.1-flash-lite, gemini-3\.5-flash-lite, gemini-3\.8-flash/);
   assert.match(response.reason, /HTTP 503/);
-  assert.equal(exhausted.delays.length, 6);
+  assert.equal(exhausted.delays.length, 3);
 });
 
-test("batch fallback keeps missing-id requests on the selected model and caches results", async () => {
+test("batch fallback translates missing ids and caches results", async () => {
   const requests = [];
   const primary = "gemini-3.1-flash-lite";
   const h = createHarness(async (url, options) => {
@@ -187,14 +354,14 @@ test("batch fallback keeps missing-id requests on the selected model and caches 
   assert.equal(result.usedModel, "gemini-3.5-flash-lite");
   assert.equal(result.fallbackFrom, primary);
   assert.deepEqual(requests.map(request => request.model), [
-    primary, primary, primary, "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"
+    primary, primary, "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"
   ]);
   assert.equal(requests.at(-1).batch, false);
   const cached = await h.message(message);
   assert.equal(cached.usedModel, "gemini-3.5-flash-lite");
   assert.equal(cached.fallbackFrom, primary);
   assert.equal(cached.cachedCount, 2);
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 4);
 });
 
 test("batch schema rejection retries without schema, but a second 400 is fatal", async () => {
@@ -209,7 +376,7 @@ test("batch schema rejection retries without schema, but a second 400 is fatal",
   assert.deepEqual(h.delays, []);
 });
 
-test("a missing-id failure retries the batch on the selected model before moving on", async () => {
+test("a missing-id failure falls back without repeating successful batch cues", async () => {
   const requests = [];
   const h = createHarness(async (url, options) => {
     const model = requestedModel(url);
@@ -219,21 +386,16 @@ test("a missing-id failure retries the batch on the selected model before moving
     if (model === "gemini-3.5-flash-lite") {
       return batch ? geminiResponse('[{"id":0,"translation":"one"}]') : httpError(503);
     }
-    return geminiResponse('[{"id":0,"translation":"one"},{"id":1,"translation":"two"}]');
+    return geminiResponse("two");
   }, "gemini-3.1-flash-lite");
   const result = await h.message({ type: "YTLL_TRANSLATE_BATCH", items: [
     { index: 0, text: "first" }, { index: 1, text: "second" }
   ] });
   assert.equal(result.ok, true);
   assert.equal(result.usedModel, "gemini-3.8-flash");
-  assert.deepEqual(requests.map(({ model }) => model), [
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash-lite", "gemini-3.5-flash-lite",
-    "gemini-3.5-flash-lite", "gemini-3.5-flash-lite",
-    "gemini-3.5-flash-lite", "gemini-3.5-flash-lite",
-    "gemini-3.8-flash"
-  ]);
-  assert.deepEqual(h.delays, [400, 800]);
+  assert.equal(result.translations[0], "one");
+  assert.equal(result.translations[1], "two");
+  assert.equal(h.translations.size, 2);
 });
 
 test("single and batch SSML use the voice locale, with an Arabic fallback", () => {
@@ -345,43 +507,39 @@ test("translation batches propagate optional pacing hints without changing unhin
   assert.match(prompts[2], /"targetSec":2/);
 });
 
-test("batch translations use one cache read and write, header auth, and parallel missing fallbacks", { timeout: 5000 }, async () => {
+test("batch translations cache partial results and fetch missing cues sequentially", async () => {
   const requests = [];
-  const fallbackResolvers = [];
-  let bothStarted;
-  const started = new Promise(resolve => { bothStarted = resolve; });
-  const h = createHarness((url, options) => {
+  let active = 0;
+  let maxActive = 0;
+  const h = createHarness(async (url, options) => {
     requests.push({ url, options });
     const body = JSON.parse(options.body);
     if (body.generationConfig.responseMimeType) {
-      return Promise.resolve(geminiResponse('[{"id":0,"translation":"batch"}]'));
+      return geminiResponse('[{"id":0,"translation":"batch"}]');
     }
-    return new Promise(resolve => {
-      fallbackResolvers.push(resolve);
-      if (fallbackResolvers.length === 2) bothStarted();
-    });
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    return geminiResponse(`fallback-${requests.length - 1}`);
   });
-  const cachedKey = await h.hooks.createTranslationCacheKey("cached", "en", "ar", "test-model", []);
+  const cachedKey = await h.hooks.createTranslationCacheKey("cached", "en", "ar", []);
   h.translations.set(cachedKey, { key: cachedKey, translatedText: "cached-result" });
-  const request = h.message({
+  const result = await h.message({
     type: "YTLL_TRANSLATE_BATCH",
     items: [
       { index: 0, text: "cached" }, { index: 1, text: "one" },
       { index: 2, text: "two" }, { index: 3, text: "three" }
     ]
   });
-  await started;
-  assert.equal(fallbackResolvers.length, 2, "both fallbacks must start before either completes");
-  fallbackResolvers[0](geminiResponse("fallback-one"));
-  fallbackResolvers[1](geminiResponse("fallback-two"));
-  const result = await request;
   assert.deepEqual(JSON.parse(JSON.stringify(result.translations)), {
-    0: "cached-result", 1: "batch", 2: "fallback-one", 3: "fallback-two"
+    0: "cached-result", 1: "batch", 2: "fallback-1", 3: "fallback-2"
   });
+  assert.equal(maxActive, 1);
   assert.equal(result.cachedCount, 1);
   assert.equal(result.fetchedCount, 3);
   assert.equal(h.calls.translationGetBatch, 1);
-  assert.equal(h.calls.translationPutBatch, 1);
+  assert.equal(h.calls.translationPutBatch, 3);
   for (const { url, options } of requests) {
     assert.equal(url.includes("?"), false);
     assert.equal(url.includes("test-key"), false);

@@ -91,8 +91,21 @@
             <option value="gemini-3.8-flash"></option>
           </datalist>
         </div>
+        <div class="field">
+          <label for="groqApiKey">Groq API Key (Fallback)</label>
+          <input type="password" id="groqApiKey" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="groqModel">Groq Model</label>
+          <input type="text" id="groqModel" list="groqModelOptions" placeholder="llama-3.3-70b-versatile" autocomplete="off" />
+          <datalist id="groqModelOptions">
+            <option value="llama-3.3-70b-versatile"></option>
+            <option value="qwen/qwen3-32b"></option>
+          </datalist>
+        </div>
         <div class="tts-actions">
           <button type="button" id="testGeminiBtn" class="btn-secondary">Test Gemini</button>
+          <button type="button" id="testGroqBtn" class="btn-secondary">Test Groq</button>
           <button type="button" id="clearTranslationCacheBtn" class="btn-secondary">Clear Translation Cache</button>
           <button type="button" id="clearVideoCacheBtn" class="btn-secondary">Clear Video Cache</button>
         </div>

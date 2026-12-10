@@ -9,11 +9,13 @@ const GEMINI_FALLBACK_MODELS = [
   "gemini-3.8-flash"
 ];
 const GEMINI_MAX_ATTEMPTS_PER_MODEL = 3;
+const geminiCooldowns = new Map();
 
 class GeminiRequestError extends Error {
-  constructor(message, category) {
+  constructor(message, category, retryAfterMs = 0) {
     super(message);
     this.category = category;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -31,6 +33,12 @@ async function executeGeminiWithFallback(configuredModel, runForModel, options =
   const tried = [];
   let lastError;
   for (const model of models) {
+    const cooldownKey = `${options.apiKey || ""}::${model}`;
+    if ((geminiCooldowns.get(cooldownKey) || 0) > Date.now()) {
+      tried.push(model);
+      continue;
+    }
+    geminiCooldowns.delete(cooldownKey);
     tried.push(model);
     for (let attempt = 0; attempt < GEMINI_MAX_ATTEMPTS_PER_MODEL; attempt++) {
       try {
@@ -39,19 +47,45 @@ async function executeGeminiWithFallback(configuredModel, runForModel, options =
       } catch (error) {
         if (!(error instanceof GeminiRequestError) || error.category === "fatal") throw error;
         lastError = error;
+        if (error.category === "rate-limited") {
+          geminiCooldowns.set(cooldownKey, Date.now() + Math.max(30000, Math.min(error.retryAfterMs || 30000, 60000)));
+          break;
+        }
+        if (error.retryAfterMs > 0) {
+          geminiCooldowns.set(cooldownKey, Date.now() + Math.min(error.retryAfterMs, 60000));
+          break;
+        }
         if (error.category === "unavailable") break;
+        if (error.category === "overloaded" && attempt >= 1) break;
         if (attempt + 1 < GEMINI_MAX_ATTEMPTS_PER_MODEL) await wait(400 * (2 ** attempt));
       }
     }
   }
-  throw new Error(`Gemini failed across ${tried.join(", ")} (${lastError.message})`);
+  throw new GeminiRequestError(
+    `Gemini failed across ${tried.join(", ")} (${lastError?.message || "models are cooling down"})`,
+    "unavailable"
+  );
 }
 
-async function fetchGemini(url, options) {
+async function fetchGemini(url, options, processResponse) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  let receivedResponse = false;
   try {
-    return await fetch(url, options);
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    receivedResponse = true;
+    return await processResponse(response);
   } catch (error) {
-    throw new GeminiRequestError(`Gemini network error: ${error?.message || String(error)}`, "retryable");
+    const aborted = error?.name === "AbortError";
+    if (error instanceof GeminiRequestError || (receivedResponse && !aborted && error?.name !== "TypeError")) {
+      throw error;
+    }
+    throw new GeminiRequestError(
+      aborted ? "Gemini request timed out." : `Gemini network error: ${error?.message || String(error)}`,
+      aborted ? "unavailable" : "retryable"
+    );
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -60,11 +94,18 @@ async function throwGeminiHttpError(response) {
   try {
     details = (await response.text()).trim().slice(0, 300);
   } catch (error) {
+    if (error?.name === "AbortError") throw error;
     throw new GeminiRequestError(`Gemini network error: ${error?.message || String(error)}`, "retryable");
   }
+  const retryAfter = response.headers?.get("Retry-After");
+  const seconds = Number(retryAfter);
+  const retryAfterMs = retryAfter
+    ? Math.max(0, Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now()) || 0
+    : 0;
   const category = response.status === 404 || response.status === 410 ? "unavailable" :
-    response.status === 429 || (response.status >= 500 && response.status <= 599) ? "retryable" : "fatal";
-  throw new GeminiRequestError(`Gemini returned HTTP ${response.status}${details ? `: ${details}` : ""}`, category);
+    response.status === 429 ? "rate-limited" : response.status === 503 ? "overloaded" :
+    response.status >= 500 && response.status <= 599 ? "retryable" : "fatal";
+  throw new GeminiRequestError(`Gemini returned HTTP ${response.status}${details ? `: ${details}` : ""}`, category, retryAfterMs);
 }
 
 async function readGeminiJson(response) {
@@ -81,15 +122,15 @@ async function readGeminiJson(response) {
 function cachedModelInfo(records, configuredModel) {
   const models = new Set(records.map(record => record.usedModel || null));
   const usedModel = models.size === 1 ? models.values().next().value : null;
-  return { usedModel, fallbackFrom: usedModel && usedModel !== configuredModel ? configuredModel : null };
+  return { usedModel, fallbackFrom: configuredModel && usedModel && usedModel !== configuredModel ? configuredModel : null };
 }
 
-async function createTranslationCacheKey(text, sourceLang, targetLang, model, contextSentences = []) {
+async function createTranslationCacheKey(text, sourceLang, targetLang, contextSentences = []) {
   const normalized = normalizeText(text);
   const context = Array.isArray(contextSentences)
     ? contextSentences.map(item => normalizeText(String(item))).join("||")
     : "";
-  const identity = `${sourceLang.trim().toLowerCase()}::${targetLang.trim().toLowerCase()}::${model.trim()}::${context}::${normalized}`;
+  const identity = `${sourceLang.trim().toLowerCase()}::${targetLang.trim().toLowerCase()}::${context}::${normalized}`;
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity));
   const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
   return `gemini::${hash}`;
@@ -106,7 +147,11 @@ async function getTranslationSettings() {
     geminiApiKey: typeof settings.geminiApiKey === "string" ? settings.geminiApiKey : "",
     geminiModel: typeof settings.geminiModel === "string" && settings.geminiModel.trim()
       ? settings.geminiModel.trim()
-      : "gemini-3.1-flash-lite"
+      : "gemini-3.1-flash-lite",
+    groqApiKey: typeof settings.groqApiKey === "string" ? settings.groqApiKey : "",
+    groqModel: typeof settings.groqModel === "string" && settings.groqModel.trim()
+      ? settings.groqModel.trim()
+      : "llama-3.3-70b-versatile"
   };
 }
 
@@ -136,8 +181,7 @@ function getTranslationStyleInstruction(targetLang) {
     : `Use natural, idiomatic ${language} suitable for spoken subtitles.`;
 }
 
-async function requestGeminiTranslation(text, sourceLang, targetLang, apiKey, model, contextSentences = []) {
-  validateGeminiSettings(apiKey, model);
+function makeTranslationPrompt(text, sourceLang, targetLang, contextSentences = []) {
   if (typeof text !== "string" || !text.trim()) {
     throw new Error("Translation text must not be empty.");
   }
@@ -149,12 +193,17 @@ async function requestGeminiTranslation(text, sourceLang, targetLang, apiKey, mo
   const contextBlock = Array.isArray(contextSentences) && contextSentences.length > 0
     ? `\nContext from preceding cues:\n${contextSentences.map(item => String(item).trim()).filter(Boolean).join("\n")}\n`
     : "";
-  const prompt =
+  return (
     `Translate the following text from ${sourceLang.trim()} to ${targetLang.trim()}.\n` +
     contextBlock +
     `${getTranslationStyleInstruction(targetLang)} Return only the translation, with no notes or quotations.\n\n` +
-    text.trim();
+    text.trim()
+  );
+}
 
+async function requestGeminiTranslation(text, sourceLang, targetLang, apiKey, model, contextSentences = []) {
+  validateGeminiSettings(apiKey, model);
+  const prompt = makeTranslationPrompt(text, sourceLang, targetLang, contextSentences);
   const modelName = encodeURIComponent(model.trim());
   const response = await fetchGemini(
     `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
@@ -168,13 +217,13 @@ async function requestGeminiTranslation(text, sourceLang, targetLang, apiKey, mo
           maxOutputTokens: 2048
         }
       })
+    },
+    async response => {
+      if (!response.ok) await throwGeminiHttpError(response);
+      return extractGeminiText(await readGeminiJson(response));
     }
   );
-
-  if (!response.ok) {
-    await throwGeminiHttpError(response);
-  }
-  return extractGeminiText(await readGeminiJson(response));
+  return response;
 }
 
 function parseBatchTranslationJson(rawText) {
@@ -185,7 +234,7 @@ function parseBatchTranslationJson(rawText) {
     .trim();
   const parsed = JSON.parse(stripped);
   if (!Array.isArray(parsed)) {
-    throw new Error("Gemini batch translation did not return a JSON array.");
+    throw new Error("Batch translation did not return a JSON array.");
   }
   const byId = new Map();
   for (const entry of parsed) {
@@ -201,12 +250,7 @@ function parseBatchTranslationJson(rawText) {
   return byId;
 }
 
-async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiKey, model) {
-  validateGeminiSettings(apiKey, model);
-  if (!Array.isArray(items) || items.length === 0) {
-    return new Map();
-  }
-
+function makeBatchTranslationPrompt(items, sourceLang, targetLang) {
   const firstContext = Array.isArray(items[0]?.prevContext) && items[0].prevContext.length > 0
     ? `\nPreceding context (do not translate these, use only for continuity):\n${items[0].prevContext.join("\n")}\n`
     : "";
@@ -219,7 +263,7 @@ async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiK
     ...(item.continues === true ? { continues: true } : {})
   }));
 
-  const prompt =
+  return (
     `Translate each subtitle cue in the JSON array from ${sourceLang.trim()} to ${targetLang.trim()}.\n` +
     firstContext +
     `${getTranslationStyleInstruction(targetLang)} Keep each translation aligned 1-to-1 with its id.\n` +
@@ -227,7 +271,14 @@ async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiK
       ? "Keep each translation concise and roughly match its targetSec spoken duration when provided. When continues is true, the cue continues mid-sentence into the next id—keep the phrasing connected and do not end it with a period.\n"
       : "") +
     'Return ONLY a JSON array of objects in the form [{"id": 0, "translation": "..."}].\n\n' +
-    JSON.stringify(payloadItems);
+    JSON.stringify(payloadItems)
+  );
+}
+
+async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiKey, model) {
+  validateGeminiSettings(apiKey, model);
+  if (!Array.isArray(items) || items.length === 0) return new Map();
+  const prompt = makeBatchTranslationPrompt(items, sourceLang, targetLang);
 
   const modelName = encodeURIComponent(model.trim());
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
@@ -258,26 +309,74 @@ async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiK
         contents: [{ role: "user", parts: [{ text: prompt }] }],
         generationConfig
       })
+    }, async response => {
+      if (!response.ok && response.status === 400 && useSchema) return null;
+      if (!response.ok) await throwGeminiHttpError(response);
+      return extractGeminiText(await readGeminiJson(response));
     });
   };
 
-  let response = await sendRequest(true);
-  if (!response.ok && response.status === 400) {
-    response = await sendRequest(false);
-  }
-  if (!response.ok) {
-    await throwGeminiHttpError(response);
-  }
-
-  const rawText = extractGeminiText(await readGeminiJson(response));
+  let rawText = await sendRequest(true);
+  if (rawText === null) rawText = await sendRequest(false);
   return parseBatchTranslationJson(rawText);
+}
+
+async function requestGroq(prompt, apiKey, model) {
+  if (typeof apiKey !== "string" || !apiKey.trim()) throw new Error("Enter a Groq API key.");
+  if (typeof model !== "string" || !/^[A-Za-z0-9._/-]+$/.test(model.trim())) {
+    throw new Error("Enter a valid Groq model name.");
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey.trim()}` },
+      body: JSON.stringify({ model: model.trim(), messages: [{ role: "user", content: prompt }], temperature: 0.2 }),
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      const details = (await response.text()).trim().slice(0, 300);
+      throw new Error(`Groq returned HTTP ${response.status}${details ? `: ${details}` : ""}`);
+    }
+    const data = await response.json();
+    const text = data?.choices?.[0]?.message?.content;
+    if (typeof text !== "string" || !text.trim()) throw new Error("Groq returned no translated text.");
+    return text.trim();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function requestGroqTranslation(text, sourceLang, targetLang, apiKey, model, contextSentences = []) {
+  return requestGroq(makeTranslationPrompt(text, sourceLang, targetLang, contextSentences), apiKey, model);
+}
+
+async function requestGroqBatchTranslation(items, sourceLang, targetLang, apiKey, model) {
+  if (!Array.isArray(items) || items.length === 0) return new Map();
+  const text = await requestGroq(makeBatchTranslationPrompt(items, sourceLang, targetLang), apiKey, model);
+  return parseBatchTranslationJson(text);
+}
+
+async function executeTranslation(settings, runGemini, runGroq) {
+  const hasGemini = Boolean(settings.geminiApiKey.trim());
+  if (hasGemini) {
+    try {
+      return await executeGeminiWithFallback(settings.geminiModel, runGemini, { apiKey: settings.geminiApiKey.trim() });
+    } catch (error) {
+      if (!(error instanceof GeminiRequestError) || error.category === "fatal" || !settings.groqApiKey.trim()) throw error;
+    }
+  } else if (!settings.groqApiKey.trim()) {
+    throw new Error("Enter a Gemini or Groq API key.");
+  }
+  const value = await runGroq(settings.groqModel);
+  return { value, usedModel: `groq/${settings.groqModel}`, fallbackFrom: hasGemini ? settings.geminiModel : null };
 }
 
 async function translateCached(text, sourceLang, targetLang, forceRefresh, contextSentences = []) {
   const settings = await getTranslationSettings();
-  const model = settings.geminiModel;
-  validateGeminiSettings(settings.geminiApiKey, model);
-  const key = await createTranslationCacheKey(text, sourceLang, targetLang, model, contextSentences);
+  const model = settings.geminiApiKey.trim() ? settings.geminiModel : null;
+  const key = await createTranslationCacheKey(text, sourceLang, targetLang, contextSentences);
 
   if (!forceRefresh) {
     const cached = await YTLLTranslationCache.get(key);
@@ -292,10 +391,13 @@ async function translateCached(text, sourceLang, targetLang, forceRefresh, conte
   }
 
   const translation = (async () => {
-    const result = await executeGeminiWithFallback(
-      model,
+    const result = await executeTranslation(
+      settings,
       selectedModel => requestGeminiTranslation(
         text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, contextSentences
+      ),
+      selectedModel => requestGroqTranslation(
+        text, sourceLang, targetLang, settings.groqApiKey, selectedModel, contextSentences
       )
     );
     await YTLLTranslationCache.put({ key, translatedText: result.value, usedModel: result.usedModel, createdAt: Date.now() });
@@ -312,8 +414,7 @@ async function translateCached(text, sourceLang, targetLang, forceRefresh, conte
 
 async function translateBatchCached(items, sourceLang, targetLang, forceRefresh) {
   const settings = await getTranslationSettings();
-  const model = settings.geminiModel;
-  validateGeminiSettings(settings.geminiApiKey, model);
+  const model = settings.geminiApiKey.trim() ? settings.geminiModel : null;
 
   if (!Array.isArray(items) || items.length === 0) {
     return { ok: true, translations: {}, cachedCount: 0, fetchedCount: 0, usedModel: null, fallbackFrom: null };
@@ -334,7 +435,7 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
   }
   const candidates = await Promise.all(validItems.map(async item => ({
     ...item,
-    key: await createTranslationCacheKey(item.text, sourceLang, targetLang, model, item.prevContext)
+    key: await createTranslationCacheKey(item.text, sourceLang, targetLang, item.prevContext)
   })));
   const cachedRecords = forceRefresh ? [] : await YTLLTranslationCache.getBatch(candidates.map(item => item.key));
   for (let i = 0; i < candidates.length; i++) {
@@ -355,53 +456,82 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
   const batchKey = `batch::${uncached.map(item => item.key).join(",")}`;
   if (translationInFlight.has(batchKey)) {
     const shared = await translationInFlight.get(batchKey);
-    uncached.forEach((item, index) => { translations[item.index] = shared.value[index]; });
-    return { ok: true, translations, cachedCount, fetchedCount: 0, usedModel: shared.usedModel, fallbackFrom: shared.fallbackFrom };
+    uncached.forEach((item, index) => {
+      if (shared.value[index]) translations[item.index] = shared.value[index];
+    });
+    return { ok: true, translations, cachedCount, fetchedCount: 0, usedModel: shared.usedModel,
+      fallbackFrom: shared.fallbackFrom, reason: shared.reason };
   }
 
   const batchJob = (async () => {
-    const result = await executeGeminiWithFallback(model, async selectedModel => {
-      if (uncached.length === 1 &&
-          !(Number.isFinite(uncached[0].approxSec) && uncached[0].approxSec > 0) &&
-          uncached[0].continues !== true) {
-        const single = uncached[0];
-        return [await requestGeminiTranslation(
-          single.text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, single.prevContext
-        )];
+    const singleRequest = async (item, preferred) => {
+      const requestGroq = selectedModel => requestGroqTranslation(
+        item.text, sourceLang, targetLang, settings.groqApiKey, selectedModel, item.prevContext
+      );
+      if (preferred?.usedModel.startsWith("groq/")) {
+        return { value: await requestGroq(settings.groqModel), usedModel: preferred.usedModel, fallbackFrom: preferred.fallbackFrom };
       }
-      const byId = await requestGeminiBatchTranslation(uncached, sourceLang, targetLang, settings.geminiApiKey, selectedModel);
-      const results = await Promise.allSettled(uncached.map((item, index) =>
-        byId.get(index) || requestGeminiTranslation(
-          item.text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, item.prevContext
-        )
-      ));
-      const errors = results.filter(result => result.status === "rejected").map(result => result.reason);
-      if (errors.length > 0) {
-        throw errors.find(error => !(error instanceof GeminiRequestError) || error.category === "fatal") ||
-          errors.find(error => error.category === "unavailable") || errors[0];
+      const selectedSettings = preferred
+        ? { ...settings, geminiModel: preferred.usedModel }
+        : settings;
+      const result = await executeTranslation(selectedSettings,
+        selectedModel => requestGeminiTranslation(item.text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, item.prevContext),
+        requestGroq
+      );
+      if (result.usedModel !== settings.geminiModel && settings.geminiApiKey.trim()) {
+        result.fallbackFrom = settings.geminiModel;
       }
-      return results.map(result => result.value);
-    });
-    await YTLLTranslationCache.putTranslationBatch(uncached.map((item, index) => ({
-      key: item.key,
-      translatedText: result.value[index],
-      usedModel: result.usedModel,
-      createdAt: Date.now()
-    })));
-    return result;
+      return result;
+    };
+    const single = uncached.length === 1 &&
+      !(Number.isFinite(uncached[0].approxSec) && uncached[0].approxSec > 0) &&
+      uncached[0].continues !== true;
+    const result = single
+      ? await singleRequest(uncached[0])
+      : await executeTranslation(settings,
+        selectedModel => requestGeminiBatchTranslation(uncached, sourceLang, targetLang, settings.geminiApiKey, selectedModel),
+        selectedModel => requestGroqBatchTranslation(uncached, sourceLang, targetLang, settings.groqApiKey, selectedModel)
+      );
+    const byId = single ? new Map([[0, result.value]]) : result.value;
+    const values = uncached.map((_, index) => byId.get(index));
+    const records = uncached.flatMap((item, index) => values[index] ? [{
+      key: item.key, translatedText: values[index], usedModel: result.usedModel, createdAt: Date.now()
+    }] : []);
+    if (records.length) await YTLLTranslationCache.putTranslationBatch(records);
+    let reason;
+    for (let index = 0; index < uncached.length; index++) {
+      if (values[index]) continue;
+      try {
+        const missing = await singleRequest(uncached[index], result);
+        await YTLLTranslationCache.putTranslationBatch([{
+          key: uncached[index].key, translatedText: missing.value, usedModel: missing.usedModel, createdAt: Date.now()
+        }]);
+        values[index] = missing.value;
+        result.usedModel = missing.usedModel;
+        result.fallbackFrom = missing.fallbackFrom;
+      } catch (error) {
+        if (!values.some(Boolean)) throw error;
+        reason = error?.message || String(error);
+        break;
+      }
+    }
+    return { ...result, value: values, reason };
   })();
 
   translationInFlight.set(batchKey, batchJob);
   try {
     const result = await batchJob;
-    uncached.forEach((item, index) => { translations[item.index] = result.value[index]; });
+    uncached.forEach((item, index) => {
+      if (result.value[index]) translations[item.index] = result.value[index];
+    });
     return {
       ok: true,
       translations,
       cachedCount,
-      fetchedCount: uncached.length,
+      fetchedCount: result.value.filter(Boolean).length,
       usedModel: result.usedModel,
-      fallbackFrom: result.fallbackFrom
+      fallbackFrom: result.fallbackFrom,
+      reason: result.reason
     };
   } finally {
     translationInFlight.delete(batchKey);
@@ -846,9 +976,19 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
         model,
         selectedModel => requestGeminiTranslation(
           "Hello, this is a translation test.", "English", "Arabic", apiKey, selectedModel
-        )
+        ),
+        { apiKey: apiKey.trim() }
       );
       return { ok: true, translatedText: result.value, usedModel: result.usedModel, fallbackFrom: result.fallbackFrom };
+    }
+    if (message.type === "YTLL_GROQ_TEST") {
+      const settings = await getTranslationSettings();
+      const apiKey = typeof message.groqApiKey === "string" ? message.groqApiKey : settings.groqApiKey;
+      const model = typeof message.groqModel === "string" ? message.groqModel : settings.groqModel;
+      const translatedText = await requestGroqTranslation(
+        "Hello, this is a translation test.", "English", "Arabic", apiKey, model
+      );
+      return { ok: true, translatedText, usedModel: `groq/${model.trim()}`, fallbackFrom: null };
     }
     if (
       message.type === "YTLL_TRANSLATION_CLEAR_CACHE" ||

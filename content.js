@@ -23,6 +23,8 @@
     dubMode: "auto",
     geminiApiKey: "",
     geminiModel: "gemini-3.1-flash-lite",
+    groqApiKey: "",
+    groqModel: "llama-3.3-70b-versatile",
     azureKey: "",
     azureRegion: "eastus",
     azureVoice: "ar-SA-HamedNeural",
@@ -251,7 +253,7 @@
         videoCacheSource = "live";
         captionLoadError = "";
         rebuildBlocksAndSync();
-        if (ttsSettings.geminiApiKey.trim()) {
+        if (hasLlmTranslationKey()) {
           scheduleTranslationBatches();
         } else if (cues.some(cueNeedsGeneratedTranslation)) {
           generateBilingualCuesForDubbing(cues);
@@ -735,7 +737,7 @@
               ? `Source "${sourceLang}" captions not found (loaded "${targetLang}")`
               : "";
             rebuildBlocksAndSync();
-            if (settings.enabled && !ttsSettings.geminiApiKey.trim() && cues.some(cueNeedsGeneratedTranslation)) {
+            if (settings.enabled && !hasLlmTranslationKey() && cues.some(cueNeedsGeneratedTranslation)) {
               generateBilingualCuesForDubbing(cues);
             }
             await saveVideoCache();
@@ -1351,6 +1353,10 @@
     );
   }
 
+  function hasLlmTranslationKey() {
+    return Boolean(ttsSettings.geminiApiKey.trim() || ttsSettings.groqApiKey.trim());
+  }
+
   async function generateBilingualCuesForDubbing(cuesToCheck) {
     if (!settings.enabled || usingSrt || !currentVideoId || !cuesToCheck.some(cueNeedsGeneratedTranslation)) return;
     if (!aiWorkAllowed()) {
@@ -1358,7 +1364,7 @@
       return;
     }
 
-    if (ttsSettings.geminiApiKey.trim()) {
+    if (hasLlmTranslationKey()) {
       scheduleTranslationBatches();
       return;
     }
@@ -1436,7 +1442,7 @@
       !settings.enabled ||
       usingSrt ||
       !currentVideoId ||
-      !ttsSettings.geminiApiKey.trim() ||
+      !hasLlmTranslationKey() ||
       cues.length === 0
     ) {
       return;
@@ -1537,7 +1543,7 @@
               }
               if (batchItems.some(item => typeof result.translations?.[item.index] !== "string" ||
                   !result.translations[item.index].trim())) {
-                throw new Error("Translation batch returned incomplete results.");
+                throw new Error(result.reason || "Translation batch returned incomplete results.");
               }
               translationFailedBatches.delete(batch.id);
               if (translationFailedBatches.size === 0) translationError = "";
@@ -1996,7 +2002,7 @@
         const batchId = Math.floor(cueIdx / TRANSLATION_BATCH_SIZE);
         if (
           cueNeedsGeneratedTranslation(cue) &&
-          (!ttsSettings.geminiApiKey.trim() ||
+          (!hasLlmTranslationKey() ||
             (!translationFailedBatches.has(batchId) &&
               !translationInFlight.has(batchId) && !translationQueue.some(batch => batch.id === batchId)))
         ) {
@@ -2794,7 +2800,7 @@
     }
     updateHud();
     renderCustomSubtitle();
-    if (settings.enabled && !usingSrt && ttsSettings.geminiApiKey.trim()) {
+    if (settings.enabled && !usingSrt && hasLlmTranslationKey()) {
       scheduleTranslationBatches();
     }
   }
@@ -3921,7 +3927,7 @@
           captionLoadError = `Source "${settings.sourceLang}" captions not found (loaded "${settings.targetLang}")`;
         }
         rebuildBlocksAndSync();
-        if (settings.enabled && !ttsSettings.geminiApiKey.trim() && cues.some(cueNeedsGeneratedTranslation)) {
+        if (settings.enabled && !hasLlmTranslationKey() && cues.some(cueNeedsGeneratedTranslation)) {
           generateBilingualCuesForDubbing(cues);
         }
         updateHud();
@@ -3957,6 +3963,10 @@
       geminiModel: typeof stored.geminiModel === "string" && stored.geminiModel.trim()
         ? stored.geminiModel.trim()
         : DEFAULT_TTS_SETTINGS.geminiModel,
+      groqApiKey: typeof stored.groqApiKey === "string" ? stored.groqApiKey : DEFAULT_TTS_SETTINGS.groqApiKey,
+      groqModel: typeof stored.groqModel === "string" && stored.groqModel.trim()
+        ? stored.groqModel.trim()
+        : DEFAULT_TTS_SETTINGS.groqModel,
       azureKey: typeof stored.azureKey === "string" ? stored.azureKey : DEFAULT_TTS_SETTINGS.azureKey,
       azureRegion: typeof stored.azureRegion === "string" ? stored.azureRegion : DEFAULT_TTS_SETTINGS.azureRegion,
       azureVoice: typeof stored.azureVoice === "string" ? stored.azureVoice :
@@ -4177,6 +4187,8 @@
         previousTts.dubMode === newTtsSettings.dubMode &&
         previousTts.geminiApiKey === newTtsSettings.geminiApiKey &&
         previousTts.geminiModel === newTtsSettings.geminiModel &&
+        previousTts.groqApiKey === newTtsSettings.groqApiKey &&
+        previousTts.groqModel === newTtsSettings.groqModel &&
         (previousTts.dubVolume !== newTtsSettings.dubVolume || 
          previousTts.overflowBehavior !== newTtsSettings.overflowBehavior);
       
@@ -4197,7 +4209,9 @@
       ttsSettings = newTtsSettings;
       dubModeChanged = previousTts.dubMode !== ttsSettings.dubMode;
       geminiSettingsChanged = ttsSettings.geminiApiKey !== previousGeminiKey ||
-        ttsSettings.geminiModel !== previousGeminiModel;
+        ttsSettings.geminiModel !== previousGeminiModel ||
+        ttsSettings.groqApiKey !== previousTts.groqApiKey ||
+        ttsSettings.groqModel !== previousTts.groqModel;
       if (geminiSettingsChanged) {
         resetTranslationState();
         notifyTranscriptUpdated();
@@ -4305,7 +4319,7 @@
     if (!prevEnabled) {
       if (cues.length > 0) {
         applyPassSettings(currentPassIdx);
-        if (ttsSettings.geminiApiKey.trim()) scheduleTranslationBatches();
+        if (hasLlmTranslationKey()) scheduleTranslationBatches();
         else if (cues.some(cueNeedsGeneratedTranslation)) generateBilingualCuesForDubbing(cues);
       } else {
         initForCurrentVideo();

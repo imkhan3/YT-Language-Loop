@@ -165,6 +165,25 @@ test("phrase grouping defaults on and the popup saves and restores its choice", 
   assert.equal(restored.element("phraseGrouping").checked, false);
 });
 
+test("Groq settings persist, normalize, and are sent to the test action", async () => {
+  const h = createHarness({}, true);
+  await h.hooks.init();
+  assert.equal(h.element("groqModel").value, "llama-3.3-70b-versatile");
+  h.element("groqApiKey").value = "secret";
+  h.element("groqModel").value = " qwen/qwen3-32b ";
+  await h.element("groqModel").dispatch("change");
+  assert.equal(h.stored.ttsSettings.groqApiKey, "secret");
+  assert.equal(h.stored.ttsSettings.groqModel, "qwen/qwen3-32b");
+  await h.element("testGroqBtn").dispatch("click");
+  const message = h.sent.find(item => item.type === "YTLL_GROQ_TEST");
+  assert.equal(message.groqApiKey, "secret");
+  assert.equal(message.groqModel, "qwen/qwen3-32b");
+  const restored = createHarness({ ttsSettings: h.stored.ttsSettings }, true);
+  await restored.hooks.init();
+  assert.equal(restored.element("groqApiKey").value, "secret");
+  assert.equal(restored.element("groqModel").value, "qwen/qwen3-32b");
+});
+
 test("tab-mode settings route transcript, retry, seek, reload and cache actions to the originating tab", async () => {
   const h = createHarness({}, true, { search: "?tabId=42" });
   h.setGetTranscript(async () => ({ ...payload(), translationError: "Test failure" }));
