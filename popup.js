@@ -35,7 +35,7 @@ const DEFAULT_TTS_SETTINGS = {
   geminiApiKey: "",
   geminiModel: "gemini-3.1-flash-lite",
   groqApiKey: "",
-  groqModel: "llama-3.3-70b-versatile",
+  groqModel: "qwen3.8-27b",
   azureKey: "",
   azureRegion: "eastus",
   azureVoice: "ar-SA-HamedNeural",

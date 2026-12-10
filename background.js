@@ -151,7 +151,7 @@ async function getTranslationSettings() {
     groqApiKey: typeof settings.groqApiKey === "string" ? settings.groqApiKey : "",
     groqModel: typeof settings.groqModel === "string" && settings.groqModel.trim()
       ? settings.groqModel.trim()
-      : "llama-3.3-70b-versatile"
+      : "qwen3.8-27b"
   };
 }
 

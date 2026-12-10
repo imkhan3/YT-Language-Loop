@@ -168,7 +168,7 @@ test("phrase grouping defaults on and the popup saves and restores its choice", 
 test("Groq settings persist, normalize, and are sent to the test action", async () => {
   const h = createHarness({}, true);
   await h.hooks.init();
-  assert.equal(h.element("groqModel").value, "llama-3.3-70b-versatile");
+  assert.equal(h.element("groqModel").value, "qwen3.8-27b");
   h.element("groqApiKey").value = "secret";
   h.element("groqModel").value = " qwen/qwen3-32b ";
   await h.element("groqModel").dispatch("change");

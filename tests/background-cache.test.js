@@ -161,7 +161,7 @@ for (const failure of ["timeout", "429", "503", "network"]) {
     const result = await h.message({ type: "YTLL_TRANSLATE", text: "hello" });
     assert.equal(result.ok, true);
     assert.equal(result.translatedText, "from groq");
-    assert.equal(result.usedModel, "groq/llama-3.3-70b-versatile");
+    assert.equal(result.usedModel, "qwen/qwen3.8-27b");
     assert.equal(result.fallbackFrom, "gemini-3.8-flash");
     assert.equal(requests.filter(url => !url.includes("api.groq.com")).length,
       failure === "503" ? 2 : failure === "network" ? 3 : 1);
@@ -215,7 +215,7 @@ test("503 Retry-After skips the model and Groq handles the batch", async () => {
   const result = await h.message({ type: "YTLL_TRANSLATE_BATCH", items: [
     { index: 0, text: "first" }, { index: 1, text: "second" }
   ] });
-  assert.equal(result.usedModel, "groq/llama-3.3-70b-versatile");
+  assert.equal(result.usedModel, "qwen/qwen3.8-27b");
   assert.equal(result.fallbackFrom, "gemini-3.8-flash");
   assert.equal(result.translations[1], "two");
   assert.equal(geminiCalls, 1);
