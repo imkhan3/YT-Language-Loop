@@ -156,6 +156,8 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
           settings = { ...structuredClone(DEFAULT_SETTINGS), ...newSettings };
           ttsSettings = { ...DEFAULT_TTS_SETTINGS, ...newTts };
           cues = newCues;
+          humanTargetCheck = { videoId: currentVideoId, cues, sourceLang: settings.sourceLang,
+            targetLang: settings.targetLang, done: true };
           blocks = buildBlocks(cues, settings.subtitlesPerLoop || 5);
           currentBlockIdx = 0;
           currentPassIdx = 0;
@@ -856,7 +858,7 @@ test("does not rebuild translation queue while needed batches are in flight or q
     ? new Promise(() => {}) : Promise.resolve({ ok: true }));
   h.hooks.ensureDubPrefetchForCurrentBlock();
   const queue = h.hooks.queue();
-  assert.equal(queue.length, 1);
+  assert.equal(queue.length, 0);
   for (let i = 0; i < 10; i++) h.hooks.ensureDubPrefetchForCurrentBlock();
   assert.equal(h.hooks.queue(), queue);
   assert.equal(h.sent.filter(message => message.type === "YTLL_TRANSLATE_BATCH").length, 1);

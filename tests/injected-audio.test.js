@@ -194,6 +194,89 @@ test("bilingual generation uses the original fetch without recapturing timedtext
   assert.equal(h.timedtextCache.size, 0);
 });
 
+test("bilingual generation reuses source cache and captures a pot-protected translation", async () => {
+  const sourceTrack = {
+    languageCode: "en", isTranslatable: true, baseUrl: "https://www.youtube.com/api/timedtext?lang=en"
+  };
+  const selected = [];
+  const unloaded = [];
+  let h;
+  const player = {
+    getPlayerResponse: () => ({ captions: { playerCaptionsTracklistRenderer: { captionTracks: [sourceTrack] } } }),
+    getOption(_module, name) { return name === "tracklist" ? [sourceTrack] : {}; },
+    loadModule() {},
+    unloadModule(name) { unloaded.push(name); },
+    setOption(_module, _name, track) {
+      selected.push(track);
+      if (track.translationLanguage) {
+        h.handleCapturedTimedtext("https://www.youtube.com/api/timedtext?v=video1&lang=en&tlang=ar", target);
+      }
+    }
+  };
+  const source = JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "hello" }] }] });
+  const target = JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "مرحبا" }] }] });
+  const urls = [];
+  h = createHarness(player, async url => {
+    urls.push(new URL(url));
+    return { ok: true, text: async () => "" };
+  });
+  h.handleCapturedTimedtext("https://www.youtube.com/api/timedtext?v=video1&lang=en", source);
+  const srt = await h.generateBilingualSrt("en", "ar", true);
+  assert.match(srt, /hello/);
+  assert.match(srt, /مرحبا/);
+  assert.equal(urls.length, 1);
+  assert.equal(urls[0].searchParams.get("tlang"), "ar");
+  assert.equal(selected[0].translationLanguage.languageCode, "ar");
+  assert.deepEqual(unloaded, ["captions", "cc"]);
+  assert.deepEqual(Object.keys(selected.at(-1)), []);
+});
+
+test("human-only caption fetch ignores an ASR cache and prefers a human track", async () => {
+  const tracks = [
+    { languageCode: "ar", kind: "asr", baseUrl: "https://www.youtube.com/api/timedtext?track=asr" },
+    { languageCode: "ar-SA", baseUrl: "https://www.youtube.com/api/timedtext?track=human" }
+  ];
+  const urls = [];
+  const h = createHarness({
+    getPlayerResponse: () => ({ captions: { playerCaptionsTracklistRenderer: { captionTracks: tracks } } })
+  }, async url => {
+    urls.push(new URL(url));
+    return { ok: true, text: async () => '{"events":[]}' };
+  });
+  h.handleCapturedTimedtext("https://www.youtube.com/api/timedtext?v=video1&lang=ar&kind=asr", "asr");
+  const result = await h.fetchSubtitlesForLang("ar", { humanOnly: true });
+  assert.equal(result.ok, true);
+  assert.equal(urls[0].searchParams.get("track"), "human");
+  tracks.pop();
+  assert.equal((await h.fetchSubtitlesForLang("ar", { humanOnly: true })).ok, false);
+});
+
+test("caption capture restores a previously selected native track", async () => {
+  const sourceTrack = { languageCode: "en", baseUrl: "https://www.youtube.com/api/timedtext?lang=en" };
+  const targetTrack = { languageCode: "ar", baseUrl: "https://www.youtube.com/api/timedtext?lang=ar" };
+  const previous = { languageCode: "fr" };
+  const selected = [];
+  let h;
+  const raw = JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "test" }] }] });
+  const player = {
+    getPlayerResponse: () => ({ captions: { playerCaptionsTracklistRenderer: {
+      captionTracks: [sourceTrack, targetTrack]
+    } } }),
+    getOption(_module, name) { return name === "tracklist" ? [sourceTrack, targetTrack] : previous; },
+    loadModule() {},
+    setOption(_module, _name, track) {
+      selected.push(track);
+      if (track.languageCode === "ar") {
+        h.handleCapturedTimedtext("https://www.youtube.com/api/timedtext?v=video1&lang=ar", raw);
+      }
+    }
+  };
+  h = createHarness(player, async () => ({ ok: true, text: async () => "" }));
+  h.handleCapturedTimedtext("https://www.youtube.com/api/timedtext?v=video1&lang=en", raw);
+  await h.generateBilingualSrt("en", "ar");
+  assert.equal(selected.at(-1), previous);
+});
+
 test("caption fetch prefers language codes over misleading names and uses the mobile host", async () => {
   const tracks = [
     { languageCode: "en-US", name: { simpleText: "English (translated from Arabic)" }, baseUrl: "https://www.youtube.com/api/timedtext?track=english" },
@@ -258,7 +341,7 @@ test("bilingual generation selects regional language tracks and prefers exact an
   });
   h.window.location.host = "m.youtube.com";
   await h.generateBilingualSrt("en", "ar");
-  assert.deepEqual(urls.map(url => url.searchParams.get("track")), ["en-manual", "ar-exact"]);
+  assert.deepEqual(urls.map(url => url.searchParams.get("track")), ["en-manual", "ar-regional"]);
   assert.ok(urls.every(url => url.host === "m.youtube.com" && !url.searchParams.has("tlang")));
   urls.length = 0;
   tracks.pop();

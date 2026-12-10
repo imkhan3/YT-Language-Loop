@@ -50,6 +50,9 @@
   let translationGeneration = 0;
   const translationInFlight = new Set();
   const translationFailedBatches = new Set();
+  const translationRetryTimers = new Map();
+  const translationRetriedBatches = new Set();
+  let humanTargetCheck = null;
   let translationError = "";
   let translationNotice = "";
   let currentBlockIdx = 0;
@@ -582,7 +585,7 @@
     );
   }
 
-  async function reloadGeneratedCaptions(videoId, languages = null, preservePassIdx = null) {
+  async function reloadGeneratedCaptions(videoId, languages = null, preservePassIdx = null, options = {}) {
     const keepManualSrt = usingSrt && !usingGeneratedSrt;
     const requestId = ++captionGenerationRequest;
     const { sourceLang, targetLang } = languages || (await loadLanguageSettings());
@@ -592,19 +595,21 @@
       if (
         requestId !== captionGenerationRequest ||
         currentVideoId !== videoId ||
-        getVideoIdFromUrl() !== videoId
+        getVideoIdFromUrl() !== videoId ||
+        (options.isCurrent && !options.isCurrent())
       ) {
         return { ok: false, canceled: true };
       }
 
       const result = await sendToPage(
         "GENERATE_BILINGUAL_SRT",
-        { sourceLang, targetLang },
+        { sourceLang, targetLang, useCustomSubs: hasCustomOverlaySubs() },
         12000
       );
       if (
         requestId !== captionGenerationRequest ||
-        getVideoIdFromUrl() !== videoId
+        getVideoIdFromUrl() !== videoId ||
+        (options.isCurrent && !options.isCurrent())
       ) {
         return { ok: false, canceled: true };
       }
@@ -632,6 +637,7 @@
           const updatedExistingCues = cues.length > 0;
           if (updatedExistingCues) {
             for (const cue of cues) {
+              if (typeof cue.targetText === "string" && cue.targetText.trim()) continue;
               const midpoint = (cue.start + cue.end) / 2;
               const overlapMatches = segments.filter(segment => {
                 const overlap = Math.min(cue.end, segment.end) - Math.max(cue.start, segment.start);
@@ -665,7 +671,7 @@
       if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 600));
     }
 
-    if (!keepManualSrt) {
+    if (!keepManualSrt && !options.suppressError) {
       captionLoadError = reason;
       notifyTranscriptUpdated();
       updateHud();
@@ -704,7 +710,9 @@
         if (usingSrt) return { ok: true, manual: true, segments: cues.length };
         if (cues.length > 0) return { ok: true, segments: cues.length };
 
-        const result = await sendToPage("FETCH_SOURCE_EVENTS", { langCode });
+        const result = await sendToPage("FETCH_SOURCE_EVENTS", {
+          langCode, useCustomSubs: hasCustomOverlaySubs()
+        });
         if (requestId !== captionGenerationRequest || getVideoIdFromUrl() !== videoId) {
           return { ok: false, canceled: true };
         }
@@ -1357,8 +1365,65 @@
     return Boolean(ttsSettings.geminiApiKey.trim() || ttsSettings.groqApiKey.trim());
   }
 
+  function humanTargetsReady() {
+    if (!cues.some(cueNeedsGeneratedTranslation)) return true;
+    const videoId = currentVideoId;
+    const cueList = cues;
+    const sourceLang = settings.sourceLang;
+    const targetLang = settings.targetLang;
+    if (humanTargetCheck && humanTargetCheck.videoId === videoId &&
+        humanTargetCheck.cues === cueList && humanTargetCheck.sourceLang === sourceLang &&
+        humanTargetCheck.targetLang === targetLang) return humanTargetCheck.done;
+    const check = { videoId, cues: cueList, sourceLang, targetLang, done: false };
+    humanTargetCheck = check;
+    (async () => {
+      try {
+        const result = await sendToPage("FETCH_HUMAN_TARGET_EVENTS", {
+          langCode: targetLang, useCustomSubs: hasCustomOverlaySubs()
+        }, 12000);
+        if (humanTargetCheck !== check || currentVideoId !== videoId || cues !== cueList ||
+            settings.sourceLang !== sourceLang || settings.targetLang !== targetLang || usingSrt) return;
+        if (result?.ok && result.raw) {
+          const targets = parseSubtitles(result.raw);
+          if (targets.length === 0) {
+            console.warn("[YT Lang Loop] Human target captions contained no readable cues.");
+          }
+          let changed = false;
+          for (const cue of cueList) {
+            if (!cueNeedsGeneratedTranslation(cue)) continue;
+            const matches = targets.filter(target => {
+              const overlap = Math.min(cue.end, target.end) - Math.max(cue.start, target.start);
+              return overlap > 0;
+            });
+            const text = matches.map(target => target.text).filter(Boolean).join(" ").trim();
+            if (text) { cue.targetText = text; changed = true; }
+          }
+          if (changed) {
+            notifyTranscriptUpdated();
+            renderCustomSubtitle();
+            await saveVideoCache();
+          }
+        } else if (result?.reason && !result.reason.startsWith("No human ")) {
+          console.warn("[YT Lang Loop] Could not load human target captions:", result.reason);
+        }
+      } catch (error) {
+        console.error("[YT Lang Loop] Failed to check human target captions:", error);
+      } finally {
+        if (humanTargetCheck === check) {
+          check.done = true;
+          if (currentVideoId === videoId && cues === cueList && settings.enabled && !usingSrt) {
+            if (hasLlmTranslationKey()) scheduleTranslationBatches();
+            else if (cues.some(cueNeedsGeneratedTranslation)) generateBilingualCuesForDubbing(cues);
+          }
+        }
+      }
+    })();
+    return false;
+  }
+
   async function generateBilingualCuesForDubbing(cuesToCheck) {
     if (!settings.enabled || usingSrt || !currentVideoId || !cuesToCheck.some(cueNeedsGeneratedTranslation)) return;
+    if (!humanTargetsReady()) return;
     if (!aiWorkAllowed()) {
       if (!resolvedAiCapabilities()) pendingGeneratedCaptions = true;
       return;
@@ -1424,6 +1489,7 @@
     translationGeneration += 1;
     translationQueue = [];
     translationInFlight.clear();
+    clearTranslationRetries();
     videoCacheGeneration += 1;
     await videoCacheSavePromise;
   }
@@ -1432,9 +1498,16 @@
     translationGeneration += 1;
     translationQueue = [];
     translationInFlight.clear();
+    clearTranslationRetries();
     translationFailedBatches.clear();
     translationError = "";
     translationNotice = "";
+  }
+
+  function clearTranslationRetries() {
+    for (const timer of translationRetryTimers.values()) clearTimeout(timer);
+    translationRetryTimers.clear();
+    translationRetriedBatches.clear();
   }
 
   function scheduleTranslationBatches() {
@@ -1447,30 +1520,22 @@
     ) {
       return;
     }
+    if (!humanTargetsReady()) return;
     if (!aiWorkAllowed()) return;
 
     const currentBlock = blocks[currentBlockIdx];
     if (!currentBlock) return;
     const blockStart = currentBlock.subStartNum - 1;
-    const blockEnd = currentBlock.subEndNum;
-    const batchIds = new Set();
-    for (let cueIndex = blockStart; cueIndex < blockEnd; cueIndex++) {
-      batchIds.add(Math.floor(cueIndex / TRANSLATION_BATCH_SIZE));
-    }
-
-    const firstBatchId = Math.floor(blockStart / TRANSLATION_BATCH_SIZE);
+    const activeCue = findCueIndexForTime(getVideoElement()?.currentTime ?? -1);
+    const cueIndex = activeCue >= blockStart && activeCue < currentBlock.subEndNum ? activeCue : blockStart;
+    const firstBatchId = Math.floor(cueIndex / TRANSLATION_BATCH_SIZE);
+    const batchIds = new Set([firstBatchId]);
     const firstBatchEnd = Math.min(cues.length, (firstBatchId + 1) * TRANSLATION_BATCH_SIZE);
-    if (firstBatchEnd - blockEnd <= 5 && firstBatchEnd < cues.length) {
+    if (!translationError && firstBatchEnd - cueIndex <= 3 && firstBatchEnd < cues.length) {
       batchIds.add(firstBatchId + 1);
     }
-    const nextBlock = blocks[currentBlockIdx + 1];
-    if (nextBlock) {
-      const nextBlockStart = nextBlock.subStartNum - 1;
-      const nextBatchId = Math.floor(nextBlockStart / TRANSLATION_BATCH_SIZE);
-      if (nextBatchId > firstBatchId) batchIds.add(nextBatchId);
-    }
 
-    translationQueue = Array.from(batchIds)
+    const nextQueue = Array.from(batchIds)
       .sort((a, b) => a - b)
       .map(id => ({
         id,
@@ -1482,6 +1547,11 @@
         !translationFailedBatches.has(batch.id) &&
         cues.slice(batch.start, batch.end).some(cueNeedsGeneratedTranslation)
       );
+    if (translationQueue.length !== nextQueue.length ||
+        translationQueue.some((batch, index) => batch.id !== nextQueue[index].id ||
+          batch.start !== nextQueue[index].start || batch.end !== nextQueue[index].end)) {
+      translationQueue = nextQueue;
+    }
 
     pumpTranslationQueue();
   }
@@ -1503,6 +1573,7 @@
         const generation = translationGeneration;
         const videoId = currentVideoId;
         const cueList = cues;
+        let savedPartial = false;
         translationInFlight.add(batch.id);
         try {
           const batchItems = [];
@@ -1533,7 +1604,7 @@
               sourceLang: settings.sourceLang,
               targetLang: settings.targetLang
             });
-            if (!result?.ok) throw new Error(result?.reason || "Translation batch failed");
+            if (!result) throw new Error("Translation batch failed");
             if (generation === translationGeneration && videoId === currentVideoId && cueList === cues) {
               for (const item of batchItems) {
                 const translatedText = result.translations?.[item.index];
@@ -1541,9 +1612,19 @@
                   cueList[item.index].targetText = translatedText.trim();
                 }
               }
-              if (batchItems.some(item => typeof result.translations?.[item.index] !== "string" ||
-                  !result.translations[item.index].trim())) {
-                throw new Error(result.reason || "Translation batch returned incomplete results.");
+              const incomplete = !result.ok || batchItems.some(item =>
+                typeof result.translations?.[item.index] !== "string" || !result.translations[item.index].trim());
+              if (incomplete && batchItems.some(item => typeof result.translations?.[item.index] === "string" &&
+                  result.translations[item.index].trim())) {
+                notifyTranscriptUpdated();
+                renderCustomSubtitle();
+                await saveVideoCache();
+                savedPartial = true;
+              }
+              if (generation !== translationGeneration || videoId !== currentVideoId || cueList !== cues) continue;
+              if (incomplete) {
+                throw new Error(result.reason || (result.ok
+                  ? "Translation batch returned incomplete results." : "Translation batch failed"));
               }
               translationFailedBatches.delete(batch.id);
               if (translationFailedBatches.size === 0) translationError = "";
@@ -1558,16 +1639,44 @@
           if (generation === translationGeneration && videoId === currentVideoId && cueList === cues) {
             translationFailedBatches.add(batch.id);
             translationError = error?.message || "Translation failed";
+            translationQueue = [];
             dismissedAlertKey = "";
             notifyTranscriptUpdated();
             updateHud();
+            const transient = /(?:429|503|rate.?limit|quota|timed?\s*out|timeout|network|unavailable|fetch|disconnect|abort)/i
+              .test(translationError);
+            if (transient && !translationRetriedBatches.has(batch.id)) {
+              const timer = setTimeout(() => {
+                translationRetryTimers.delete(batch.id);
+                if (generation !== translationGeneration || videoId !== currentVideoId ||
+                    cueList !== cues || !settings.enabled) return;
+                translationRetriedBatches.add(batch.id);
+                translationFailedBatches.delete(batch.id);
+                scheduleTranslationBatches();
+              }, 20000);
+              translationRetryTimers.set(batch.id, timer);
+            } else {
+              const isCurrent = () => generation === translationGeneration && videoId === currentVideoId &&
+                cueList === cues && settings.enabled && !usingSrt;
+              const fallback = await reloadGeneratedCaptions(videoId,
+                { sourceLang: settings.sourceLang, targetLang: settings.targetLang }, currentPassIdx,
+                { isCurrent, suppressError: true });
+              if (isCurrent() && fallback?.ok &&
+                  !cueList.slice(batch.start, batch.end).some(cueNeedsGeneratedTranslation)) {
+                translationFailedBatches.delete(batch.id);
+                if (translationFailedBatches.size === 0) translationError = "";
+                translationNotice = "Using YouTube auto-translate (LLM unavailable)";
+                showDubFeedback(translationNotice);
+                notifyTranscriptUpdated();
+              }
+            }
           }
         } finally {
           translationInFlight.delete(batch.id);
         }
 
         if (generation === translationGeneration && videoId === currentVideoId) {
-          await saveVideoCache();
+          if (!savedPartial) await saveVideoCache();
           renderCustomSubtitle();
           ensureDubPrefetchForCurrentBlock();
           updateHud();
@@ -2787,6 +2896,9 @@
     stopDubPlayback();
     clearDubAudioUrls();
     translationGeneration += 1;
+    clearTranslationRetries();
+    translationFailedBatches.clear();
+    translationError = "";
     translationQueue = [];
     translationInFlight.clear();
     blocks = buildBlocks(cues, settings.subtitlesPerLoop || 5);
@@ -3726,7 +3838,15 @@
     lastProgrammaticSeekTo = null;
     video.dataset.ytllAttached = "true";
 
-    video.addEventListener("timeupdate", renderCustomSubtitle);
+    video.addEventListener("timeupdate", () => {
+      renderCustomSubtitle();
+      if (!translationError && settings.enabled && hasLlmTranslationKey()) {
+        const index = findCueIndexForTime(video.currentTime);
+        if (index >= 0 && TRANSLATION_BATCH_SIZE - (index % TRANSLATION_BATCH_SIZE) <= 3) {
+          scheduleTranslationBatches();
+        }
+      }
+    });
     video.addEventListener("play", unlockDubAudio);
     video.addEventListener("pause", () => {
       if (!waitingForDubEnd && !waitingForDubBuffer) dubAudio.pause();
@@ -4267,6 +4387,7 @@
       translationGeneration += 1;
       translationQueue = [];
       translationInFlight.clear();
+      clearTranslationRetries();
     }
     syncLoopTickerState();
 

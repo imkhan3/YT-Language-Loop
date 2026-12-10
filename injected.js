@@ -22,14 +22,20 @@
 
   // Cache captured timedtext responses by videoId + languageCode
   const timedtextCache = new Map();
+  const timedtextMetadata = new Map();
   const MAX_TIMEDTEXT_ENTRIES = 12;
+  let timedtextSequence = 0;
   let lastSetAudioTrack = null;
+  let customSubsActive = false;
 
-  function cacheTimedtext(key, text) {
+  function cacheTimedtext(key, text, metadata = {}) {
     if (!timedtextCache.has(key) && timedtextCache.size >= MAX_TIMEDTEXT_ENTRIES) {
-      timedtextCache.delete(timedtextCache.keys().next().value);
+      const oldest = timedtextCache.keys().next().value;
+      timedtextCache.delete(oldest);
+      timedtextMetadata.delete(oldest);
     }
     timedtextCache.set(key, text);
+    timedtextMetadata.set(key, { ...metadata, sequence: ++timedtextSequence });
   }
 
   function postToContent(type, payload = {}) {
@@ -72,7 +78,9 @@
       const v = url.searchParams.get("v") || getVideoId();
       const lang = url.searchParams.get("tlang") || url.searchParams.get("lang") || "";
       if (v && lang && text && text.trim().length > 0) {
-        cacheTimedtext(`${v}:${lang.toLowerCase()}`, text);
+        cacheTimedtext(`${v}:${lang.toLowerCase()}`, text, {
+          human: !url.searchParams.has("tlang") && url.searchParams.get("kind") !== "asr"
+        });
         postToContent("TIMEDTEXT_CAPTURED", { videoId: v, lang: lang.toLowerCase(), raw: text });
       }
     } catch (_) {}
@@ -302,28 +310,87 @@
     });
   }
 
-  async function fetchSubtitlesForLang(langCode) {
+  function cachedTimedtext(videoId, langCode, humanOnly = false, afterSequence = 0) {
+    for (const [key, raw] of timedtextCache.entries()) {
+      const metadata = timedtextMetadata.get(key);
+      if (key.startsWith(`${videoId}:`) && matchesLang(key.slice(videoId.length + 1), langCode) &&
+          (!humanOnly || metadata?.human) && (metadata?.sequence || 0) >= afterSequence) {
+        return raw;
+      }
+    }
+    return "";
+  }
+
+  async function captureCaptionTrack(track, langCode, translationLang, useCustomSubs, humanOnly = false) {
+    const player = getPlayer();
+    if (!player || typeof player.setOption !== "function" || typeof player.loadModule !== "function") {
+      throw new Error("Player captions API unavailable.");
+    }
+    const videoId = getVideoId();
+    const afterSequence = timedtextSequence + 1;
+    let previousTrack;
+    let previousTrackKnown = false;
+    try {
+      if (typeof player.getOption === "function") {
+        previousTrack = player.getOption("captions", "track");
+        previousTrackKnown = previousTrack != null;
+      }
+    } catch (error) {
+      console.warn("[YT Lang Loop] Could not read the previous caption track:", error.message);
+    }
+    try {
+      player.loadModule("captions");
+      let tracklist = [];
+      try {
+        tracklist = player.getOption?.("captions", "tracklist") || [];
+      } catch (error) {
+        console.warn("[YT Lang Loop] Could not read the player caption tracklist:", error.message);
+      }
+      const selected = tracklist.find(candidate =>
+        (track.vssId && candidate.vssId === track.vssId) ||
+        (candidate.languageCode === track.languageCode && (candidate.kind || "") === (track.kind || ""))
+      ) || track;
+      player.setOption("captions", "track", translationLang
+        ? { ...selected, translationLanguage: { languageCode: translationLang } }
+        : selected);
+      for (let i = 0; i < 15; i++) {
+        const raw = cachedTimedtext(videoId, langCode, humanOnly, afterSequence);
+        if (raw) return raw;
+        if (getVideoId() !== videoId) throw new Error("Video changed while loading captions.");
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+      const raw = cachedTimedtext(videoId, langCode, humanOnly, afterSequence);
+      if (raw) return raw;
+      throw new Error(`Could not capture "${langCode}" captions from YouTube.`);
+    } finally {
+      if (getVideoId() === videoId) {
+        if (useCustomSubs || customSubsActive ||
+            (previousTrackKnown && Object.keys(previousTrack).length === 0)) {
+          const restored = setSubtitleLanguage("off", "");
+          if (!restored.ok) console.warn("[YT Lang Loop] Could not turn off captions:", restored.reason);
+        } else if (previousTrackKnown) {
+          player.setOption("captions", "track", previousTrack);
+        } else {
+          console.warn("[YT Lang Loop] Could not restore the previous caption track.");
+        }
+      }
+    }
+  }
+
+  async function fetchSubtitlesForLang(langCode, options = {}) {
     const videoId = getVideoId();
     if (!videoId) return { ok: false, reason: "No video ID" };
 
-    // 1. Check cache first
-    for (const [key, raw] of timedtextCache.entries()) {
-      if (key.startsWith(`${videoId}:`) && matchesLang(key.split(":")[1], langCode)) {
-        return {
-          ok: true,
-          raw,
-          events: extractJson3Events(raw),
-          metadata: getVideoMetadata(),
-          videoId,
-          lang: langCode
-        };
+    let tracks = await getCaptionTracks();
+    if (options.humanOnly) {
+      for (let attempt = 0; tracks.length === 0 && attempt < 3 && getVideoId() === videoId; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        tracks = await getCaptionTracks();
       }
     }
-
-    // 2. Try fetching directly from captionTracks baseUrl
-    const tracks = await getCaptionTracks();
-    const codeMatches = tracks.filter(t => matchesLang(t.languageCode, langCode));
-    const nameMatches = tracks.filter(t =>
+    const eligible = options.humanOnly ? tracks.filter(track => track.kind !== "asr") : tracks;
+    const codeMatches = eligible.filter(t => matchesLang(t.languageCode, langCode));
+    const nameMatches = eligible.filter(t =>
       (!t.languageCode || t.languageCode.toLowerCase() === "und") &&
       matchesLang(t.name?.simpleText, langCode)
     );
@@ -331,6 +398,15 @@
       ...sortCaptionTracks(codeMatches, langCode),
       ...sortCaptionTracks(nameMatches, langCode)
     ];
+
+    if (options.humanOnly && matching.length === 0) {
+      return { ok: false, reason: `No human "${langCode}" caption track found.` };
+    }
+    const cached = options.humanOnly ? "" : cachedTimedtext(videoId, langCode);
+    if (cached) {
+      return { ok: true, raw: cached, events: extractJson3Events(cached),
+        metadata: getVideoMetadata(), videoId, lang: langCode };
+    }
 
     for (const track of matching) {
       try {
@@ -341,7 +417,7 @@
         if (res.ok) {
           const text = await res.text();
           if (text && text.trim().length > 0) {
-            cacheTimedtext(`${videoId}:${langCode.toLowerCase()}`, text);
+            cacheTimedtext(`${videoId}:${langCode.toLowerCase()}`, text, { human: track.kind !== "asr" });
             return {
               ok: true,
               raw: text,
@@ -355,91 +431,98 @@
       } catch (_) {}
     }
 
-    // 3. Fallback: trigger YouTube's caption module so its internal fetch gets captured
-    const subRes = setSubtitleLanguage("target", langCode);
-    if (subRes.ok) {
-      // Wait briefly for YouTube's internal timedtext request to complete
-      for (let i = 0; i < 15; i++) {
-        await new Promise((r) => setTimeout(r, 200));
-        for (const [key, raw] of timedtextCache.entries()) {
-          if (key.startsWith(`${videoId}:`) && matchesLang(key.split(":")[1], langCode)) {
-            return {
-              ok: true,
-              raw,
-              events: extractJson3Events(raw),
-              metadata: getVideoMetadata(),
-              videoId,
-              lang: langCode
-            };
-          }
-        }
+    for (const track of matching) {
+      try {
+        const raw = await captureCaptionTrack(track, langCode, null, options.useCustomSubs, options.humanOnly);
+        return { ok: true, raw, events: extractJson3Events(raw),
+          metadata: getVideoMetadata(), videoId, lang: langCode };
+      } catch (error) {
+        console.warn("[YT Lang Loop] Could not capture caption track:", error.message);
       }
     }
 
     return { ok: false, reason: `Could not load "${langCode}" subtitles for this video` };
   }
 
-  async function generateBilingualSrt(sourceLang = "en", targetLang = "ar") {
-  const player = document.querySelector("#movie_player");
-  const playerResponse = player?.getPlayerResponse?.() || window.ytInitialPlayerResponse;
-  const tracks = playerResponse?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-
-  if (!tracks || tracks.length === 0) {
-    throw new Error("No captions available for this video.");
-  }
-
-  const findBestTrack = (lang) =>
-    sortCaptionTracks(tracks.filter(t => matchesLang(t.languageCode, lang)), lang)[0];
-
-  let sourceTrack = findBestTrack(sourceLang);
-  let targetTrack = findBestTrack(targetLang);
-
-  // Fallback: auto-translate from the other track if missing
-  let sourceTlang = null;
-  let targetTlang = null;
-
-  if (!sourceTrack && targetTrack?.isTranslatable) {
-    sourceTrack = targetTrack;
-    sourceTlang = sourceLang;
-  }
-  if (!targetTrack && sourceTrack?.isTranslatable) {
-    targetTrack = sourceTrack;
-    targetTlang = targetLang;
-  }
-
-  // Last resort: use the first translatable track for both
-  if (!sourceTrack || !targetTrack) {
-    const fallback = tracks.find((t) => t.isTranslatable) || tracks[0];
-    if (!sourceTrack) {
-      sourceTrack = fallback;
-      if (fallback.languageCode !== sourceLang) sourceTlang = sourceLang;
+  async function generateBilingualSrt(sourceLang = "en", targetLang = "ar", useCustomSubs = false) {
+    const tracks = await getCaptionTracks();
+    if (tracks.length === 0) throw new Error("No captions available for this video.");
+    const videoId = getVideoId();
+    const findBestTrack = lang => sortCaptionTracks(
+      tracks.filter(t => matchesLang(t.languageCode, lang)), lang
+    )[0];
+    let sourceTrack = findBestTrack(sourceLang);
+    const humanTargets = tracks.filter(t => t.kind !== "asr" && matchesLang(t.languageCode, targetLang));
+    let targetTrack = sortCaptionTracks(humanTargets, targetLang)[0] || findBestTrack(targetLang);
+    let sourceTlang = null;
+    let targetTlang = null;
+    if (!sourceTrack && targetTrack?.isTranslatable) {
+      sourceTrack = targetTrack;
+      sourceTlang = sourceLang;
     }
-    if (!targetTrack) {
-      targetTrack = fallback;
-      if (fallback.languageCode !== targetLang) targetTlang = targetLang;
+    if (!targetTrack && sourceTrack?.isTranslatable) {
+      targetTrack = sourceTrack;
+      targetTlang = targetLang;
     }
+    if (!sourceTrack || !targetTrack) {
+      const fallback = tracks.find(t => t.isTranslatable);
+      if (!fallback) throw new Error("No translatable caption track available.");
+      if (!sourceTrack) { sourceTrack = fallback; sourceTlang = sourceLang; }
+      if (!targetTrack) { targetTrack = fallback; targetTlang = targetLang; }
+    }
+
+    const fetchTrack = async (track, lang, tlang) => {
+      const cached = cachedTimedtext(videoId, lang);
+      if (cached) {
+        const parsed = parseCapturedCaptionCues(cached);
+        if (parsed.length) return parsed;
+      }
+      let reason = "Empty caption response (YouTube may require a pot token).";
+      try {
+        const url = new URL(track.baseUrl, window.location.origin);
+        url.host = window.location.host;
+        url.searchParams.set("fmt", "json3");
+        if (tlang) url.searchParams.set("tlang", tlang);
+        const response = await origFetch(url.toString(), { credentials: "include" });
+        if (!response.ok) throw new Error(`Failed to fetch captions (${response.status})`);
+        const text = await response.text();
+        const parsed = parseCapturedCaptionCues(text);
+        if (parsed.length) return parsed;
+      } catch (error) {
+        reason = error?.message || String(error);
+      }
+      try {
+        const raw = await captureCaptionTrack(track, lang, tlang, useCustomSubs);
+        const parsed = parseCapturedCaptionCues(raw);
+        if (parsed.length) return parsed;
+        throw new Error("Captured captions contained no readable cues.");
+      } catch (error) {
+        throw new Error(`${reason} ${error?.message || String(error)}`);
+      }
+    };
+
+    const sourceCues = await fetchTrack(sourceTrack, sourceLang, sourceTlang);
+    const targetCues = await fetchTrack(targetTrack, targetLang, targetTlang);
+    return buildPairedSrt(sourceCues, targetCues);
   }
 
-  const fetchTrackJson3 = async (track, tlang) => {
-    const url = new URL(track.baseUrl);
-    url.host = location.host; // Keeps it same-origin on both www.youtube.com and m.youtube.com
-    url.searchParams.set("fmt", "json3");
-    if (tlang) url.searchParams.set("tlang", tlang);
-
-    const res = await origFetch(url.toString(), { credentials: "include" });
-    if (!res.ok) throw new Error(`Failed to fetch captions (${res.status})`);
-    const text = await res.text();
-    if (!text) throw new Error("Empty caption response (YouTube may require a pot token).");
-    return parseJson3Events(JSON.parse(text).events || []);
-  };
-
-  const [sourceCues, targetCues] = await Promise.all([
-    fetchTrackJson3(sourceTrack, sourceTlang),
-    fetchTrackJson3(targetTrack, targetTlang),
-  ]);
-
-  return buildPairedSrt(sourceCues, targetCues);
-}
+  function parseCapturedCaptionCues(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return [];
+    if (raw.trim().startsWith("{")) {
+      try {
+        return parseJson3Events(JSON.parse(raw).events || []);
+      } catch (_) {
+        return [];
+      }
+    }
+    const doc = new DOMParser().parseFromString(raw, "text/xml");
+    return Array.from(doc.querySelectorAll("text, p")).map(node => {
+      const isParagraph = node.tagName.toLowerCase() === "p";
+      const startMs = Number(node.getAttribute(isParagraph ? "t" : "start")) * (isParagraph ? 1 : 1000);
+      const durationMs = Number(node.getAttribute(isParagraph ? "d" : "dur")) * (isParagraph ? 1 : 1000);
+      return { startMs, endMs: startMs + (durationMs || 2000), text: node.textContent.trim() };
+    }).filter(cue => Number.isFinite(cue.startMs) && cue.text);
+  }
 
 function parseJson3Events(events) {
   const raw = [];
@@ -554,12 +637,15 @@ function formatSrtTime(ms) {
     let result = null;
 
     if (action === "FETCH_SOURCE_EVENTS" || action === "FETCH_SUBTITLES") {
-      result = await fetchSubtitlesForLang(payload.langCode);
+      result = await fetchSubtitlesForLang(payload.langCode, { useCustomSubs: payload.useCustomSubs });
+    } else if (action === "FETCH_HUMAN_TARGET_EVENTS") {
+      result = await fetchSubtitlesForLang(payload.langCode, { humanOnly: true, useCustomSubs: payload.useCustomSubs });
     } else if (action === "GENERATE_BILINGUAL_SRT") {
       try {
         const srt = await generateBilingualSrt(
           payload?.sourceLang || "en",
-          payload?.targetLang || "ar"
+          payload?.targetLang || "ar",
+          payload?.useCustomSubs === true
         );
         result = { ok: true, srt };
       } catch (err) {
@@ -567,6 +653,7 @@ function formatSrtTime(ms) {
       }
     } else if (action === "APPLY_PASS") {
       const audioRes = await setAudioLanguage(payload.audioLang);
+      customSubsActive = payload.useCustomSubs === true;
       const subRes = payload.useCustomSubs
         ? setSubtitleLanguage("off", "")
         : setSubtitleLanguage(payload.subMode, payload.subLang);

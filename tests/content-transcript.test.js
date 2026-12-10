@@ -81,6 +81,9 @@ function createHarness(options = {}) {
   let pageResult;
   let capabilities = async () => ({ audioTrackCount: 1, hasTargetAudio: false });
   let fetchCaptions;
+  let fetchHumanCaptions = async () => ({ ok: false, reason: 'No human target caption track found.' });
+  const timers = new Map();
+  let timerId = 0;
   let cachedVideo;
   let windowMessageListener;
   let stored = {};
@@ -121,10 +124,16 @@ function createHarness(options = {}) {
           source: window,
           data: { source: "yt-lang-loop-page", id: message.id, result }
         }));
-      } else if (message.action === "GENERATE_BILINGUAL_SRT" && pageResult) {
+      } else if (message.action === "FETCH_HUMAN_TARGET_EVENTS") {
+        Promise.resolve(fetchHumanCaptions(message.payload.langCode)).then(result => windowMessageListener({
+          source: window,
+          data: { source: "yt-lang-loop-page", id: message.id, result }
+        }));
+      } else if (message.action === "GENERATE_BILINGUAL_SRT") {
         queueMicrotask(() => windowMessageListener({
           source: window,
-          data: { source: "yt-lang-loop-page", id: message.id, result: pageResult }
+          data: { source: "yt-lang-loop-page", id: message.id,
+            result: pageResult || { ok: false, reason: "No captions available" } }
         }));
       }
     }
@@ -214,8 +223,13 @@ function createHarness(options = {}) {
     console,
     structuredClone,
     btoa: text => Buffer.from(text, "binary").toString("base64"),
-    setTimeout(callback, delay) { if (delay === 600) queueMicrotask(callback); return 1; },
-    clearTimeout() {},
+    setTimeout(callback, delay) {
+      const id = ++timerId;
+      if (delay === 600) queueMicrotask(callback);
+      if (delay === 20000) timers.set(id, callback);
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
     setInterval() { return 1; },
     clearInterval() {}
   };
@@ -233,6 +247,9 @@ function createHarness(options = {}) {
           usingSrt = false;
           usingGeneratedSrt = false;
           rebuildBlocksAndSync();
+          if (!${Boolean(options.checkHumanCaptions)}) humanTargetCheck = {
+            videoId, cues, sourceLang: settings.sourceLang, targetLang: settings.targetLang, done: true
+          };
         },
         enableTranslation() {
           settings.enabled = true;
@@ -240,6 +257,8 @@ function createHarness(options = {}) {
           scheduleTranslationBatches();
         },
         setTranslationKey(key) { ttsSettings.geminiApiKey = key; },
+        setBlock(index) { currentBlockIdx = index; },
+        disableLoop() { loopActive = false; },
         setDubEnabled() { ttsSettings.dubMode = "force"; ttsSettings.azureKey = "key"; },
         prepareDub() {
           settings.enabled = true;
@@ -317,6 +336,13 @@ function createHarness(options = {}) {
     setStorageError(error) { storageError = error; },
     setPageResult(result) { pageResult = result; },
     setFetchCaptions(fn) { fetchCaptions = fn; },
+    setFetchHumanCaptions(fn) { fetchHumanCaptions = fn; },
+    runRetryTimers() {
+      const pending = Array.from(timers.values());
+      timers.clear();
+      pending.forEach(callback => callback());
+    },
+    retryTimerCount() { return timers.size; },
     setCachedVideo(value) { cachedVideo = value; },
     changeSettings(value) { storageListener({ settings: { newValue: value } }, "local"); },
     changeTts(value) { storageListener({ ttsSettings: { newValue: value } }, "local"); },
@@ -791,6 +817,131 @@ test("caption fetch uses a source track that appears on a later attempt", async 
   assert.deepEqual(h.pageRequests.filter(request => request.action === "FETCH_SOURCE_EVENTS")
     .map(request => request.payload.langCode), ["ar", "ar"]);
   assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).cues[0].sourceText, "مرحبا");
+});
+
+test("human target captions are paired before any LLM request", async () => {
+  const h = createHarness({ checkHumanCaptions: true });
+  let finishHuman;
+  let translations = 0;
+  h.setTranslate(async () => { translations++; return { ok: true, translations: {} }; });
+  h.setFetchHumanCaptions(() => new Promise(resolve => { finishHuman = resolve; }));
+  h.hooks.seed("video1", []);
+  h.hooks.setEnabled(true);
+  h.hooks.setTranslationKey("key");
+  const source = JSON.stringify({ events: [
+    { tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "Hello" }] }
+  ] });
+  h.setFetchCaptions(async () => ({ ok: true, raw: source }));
+  await h.hooks.fetchCaptions(1);
+  assert.equal(translations, 0);
+  const target = JSON.stringify({ events: [
+    { tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "مرحبا" }] }
+  ] });
+  finishHuman({ ok: true, raw: target });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.currentCues()[0].targetText, "مرحبا");
+  assert.equal(translations, 0);
+});
+
+test("only the current translation batch is fetched until playback is three cues from its end", async () => {
+  const h = createHarness();
+  const requests = [];
+  h.setTranslate(async message => {
+    requests.push(message.items.map(item => item.index));
+    return { ok: true, translations: Object.fromEntries(message.items.map(item => [item.index, `t${item.index}`])) };
+  });
+  const cueList = Array.from({ length: 60 }, (_, index) => ({
+    start: index * 2, end: index * 2 + 1, sourceText: `cue ${index}`, targetText: ""
+  }));
+  h.hooks.seed("video1", cueList, 5);
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  assert.deepEqual(Array.from(requests[0]), Array.from({ length: 25 }, (_, i) => i));
+  h.hooks.setBlock(4);
+  h.video.currentTime = 40;
+  h.hooks.scheduleTranslationBatches();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  h.video.currentTime = 44;
+  h.hooks.scheduleTranslationBatches();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 2);
+  assert.deepEqual(Array.from(requests[1]), Array.from({ length: 25 }, (_, i) => i + 25));
+});
+
+test("partial translations are cached, retried once, and merged with YouTube fallback", async () => {
+  const h = createHarness();
+  let requests = 0;
+  h.setTranslate(async () => ++requests === 1
+    ? { ok: false, translations: { 0: "LLM result" }, reason: "HTTP 503" }
+    : { ok: false, reason: "HTTP 503" });
+  h.setPageResult({ ok: true, srt:
+    "1\n00:00:00,000 --> 00:00:01,000\nfirst\n\n" +
+    "2\n00:00:00,000 --> 00:00:01,000\nالأول\n\n" +
+    "3\n00:00:02,000 --> 00:00:03,000\nsecond\n\n" +
+    "4\n00:00:02,000 --> 00:00:03,000\nالثاني\n" });
+  h.hooks.seed("video1", [
+    { start: 0, end: 1, sourceText: "first", targetText: "" },
+    { start: 2, end: 3, sourceText: "second", targetText: "" }
+  ]);
+  h.hooks.disableLoop();
+  h.hooks.allowCache();
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
+  assert.equal(h.retryTimerCount(), 1);
+  assert.equal(h.cacheWrites.at(-1).cues[0].targetText, "LLM result");
+  assert.equal(h.pageRequests.filter(request => request.action === "GENERATE_BILINGUAL_SRT").length, 0);
+  h.runRetryTimers();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 2);
+  assert.equal(h.retryTimerCount(), 0);
+  const transcript = await h.message({ type: "YTLL_GET_TRANSCRIPT" });
+  assert.equal(transcript.cues[0].targetText, "LLM result");
+  assert.equal(transcript.cues[1].targetText, "الثاني");
+  assert.equal(transcript.translationError, "");
+  assert.equal(transcript.translationNotice, "Using YouTube auto-translate (LLM unavailable)");
+  assert.equal(h.cacheWrites.at(-1).cues[1].targetText, "الثاني");
+});
+
+test("translation errors suppress lookahead while a cooldown retry is pending", async () => {
+  const h = createHarness();
+  const requests = [];
+  h.setTranslate(async message => {
+    requests.push(message.items.map(item => item.index));
+    return { ok: false, reason: "HTTP 429" };
+  });
+  h.hooks.seed("video1", Array.from({ length: 50 }, (_, index) => ({
+    start: index * 2, end: index * 2 + 1, sourceText: `cue ${index}`, targetText: ""
+  })), 5);
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  h.hooks.setBlock(4);
+  h.video.currentTime = 44;
+  h.hooks.scheduleTranslationBatches();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  assert.equal(h.retryTimerCount(), 1);
+});
+
+test("changing translation settings cancels a pending cooldown retry", async () => {
+  const h = createHarness();
+  let requests = 0;
+  h.setTranslate(async () => {
+    requests++;
+    return requests === 1 ? { ok: false, reason: "HTTP 429" }
+      : { ok: true, translations: { 0: "done" } };
+  });
+  h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "hello", targetText: "" }]);
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.retryTimerCount(), 1);
+  h.changeTts({ groqApiKey: "new-key" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.retryTimerCount(), 0);
+  h.runRetryTimers();
+  assert.equal(requests, 2);
 });
 
 test("disabled initialization and block rebuild do not start translation or caption generation", async () => {
