@@ -531,7 +531,7 @@ test("HUD Copy copies the active bilingual cue on desktop and mobile without bub
     h.hooks.setEnabled(true);
     const root = h.queryAll("#yt-lang-loop-hud")[0];
     const actions = root.children.find(child => child.className === "ytll-actions");
-    const copy = actions.children.find(child => child.title === "Copy current bilingual subtitle");
+    const copy = actions.children.find(child => child.title === "Copy current and previous bilingual subtitle");
     let bubbled = 0;
     root.addEventListener("click", () => { bubbled++; });
     await copy.dispatchBubbling("click");
@@ -542,6 +542,53 @@ test("HUD Copy copies the active bilingual cue on desktop and mobile without bub
     h.runCopyTimers();
     assert.equal(copy.textContent, "Copy");
   }
+});
+
+test("HUD Copy includes the previous cue and handles short gaps and empty text", async () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [
+    { start: 0, end: 1, sourceText: " first ", targetText: " one " },
+    { start: 2, end: 3, sourceText: " second ", targetText: " two " }
+  ]);
+  const root = h.queryAll("#yt-lang-loop-hud")[0];
+  const copy = root.children.find(child => child.className === "ytll-actions")
+    .children.find(child => child.title === "Copy current and previous bilingual subtitle");
+
+  await copy.dispatch("click");
+  assert.deepEqual(h.copied, ["one\nfirst"]);
+  h.video.currentTime = 1.5;
+  await copy.dispatch("click");
+  assert.equal(h.copied.at(-1), "one\nfirst");
+  h.video.currentTime = 2.5;
+  await copy.dispatch("click");
+  assert.equal(h.copied.at(-1), "one\nfirst\n\ntwo\nsecond");
+  h.video.currentTime = 5.5;
+  await copy.dispatch("click");
+  assert.equal(h.copied.at(-1), "one\nfirst\n\ntwo\nsecond");
+  assert.equal(h.copied.length, 4);
+  h.video.currentTime = 5.501;
+  await copy.dispatch("click");
+  assert.equal(copy.textContent, "No sub");
+  assert.equal(h.copied.length, 4);
+  h.video.currentTime = -0.1;
+  await copy.dispatch("click");
+  assert.equal(copy.textContent, "No sub");
+  assert.equal(h.copied.length, 4);
+
+  h.hooks.seed("video1", [
+    { start: 0, end: 1, sourceText: " ", targetText: "" },
+    { start: 2, end: 3, sourceText: " source ", targetText: " target " }
+  ]);
+  h.video.currentTime = 2;
+  await copy.dispatch("click");
+  assert.equal(h.copied.at(-1), "target\nsource");
+  h.hooks.seed("video1", [
+    { start: 0, end: 1, sourceText: "", targetText: " " },
+    { start: 2, end: 3, sourceText: "", targetText: "" }
+  ]);
+  await copy.dispatch("click");
+  assert.equal(copy.textContent, "No sub");
+  assert.equal(h.copied.length, 5);
 });
 
 test("HUD Copy follows the active phrase cue rather than the video clock", async () => {
@@ -555,9 +602,9 @@ test("HUD Copy follows the active phrase cue rather than the video clock", async
   h.video.currentTime = 0.1;
   const root = h.queryAll("#yt-lang-loop-hud")[0];
   const copy = root.children.find(child => child.className === "ytll-actions")
-    .children.find(child => child.title === "Copy current bilingual subtitle");
+    .children.find(child => child.title === "Copy current and previous bilingual subtitle");
   await copy.dispatch("click");
-  assert.deepEqual(h.copied, ["two\nsecond"]);
+  assert.deepEqual(h.copied, ["one\nfirst\n\ntwo\nsecond"]);
 });
 
 test("HUD Copy reports empty cues and uses a fallback when clipboard access fails", async () => {
@@ -565,7 +612,7 @@ test("HUD Copy reports empty cues and uses a fallback when clipboard access fail
   h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "", targetText: "" }]);
   const root = h.queryAll("#yt-lang-loop-hud")[0];
   const copy = root.children.find(child => child.className === "ytll-actions")
-    .children.find(child => child.title === "Copy current bilingual subtitle");
+    .children.find(child => child.title === "Copy current and previous bilingual subtitle");
   await copy.dispatch("click");
   assert.equal(copy.textContent, "No sub");
   h.video.currentTime = 5;
@@ -590,7 +637,7 @@ test("HUD Copy ignores stale clipboard completions after another click", async (
   h.hooks.seed("video1", [{ start: 0, end: 1, sourceText: "first", targetText: "" }]);
   const root = h.queryAll("#yt-lang-loop-hud")[0];
   const copy = root.children.find(child => child.className === "ytll-actions")
-    .children.find(child => child.title === "Copy current bilingual subtitle");
+    .children.find(child => child.title === "Copy current and previous bilingual subtitle");
   let finish;
   h.setClipboardWriter(() => new Promise(resolve => { finish = resolve; }));
   const pending = copy.dispatch("click");

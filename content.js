@@ -2965,6 +2965,26 @@
     return cueIdx;
   }
 
+  function formatCueForCopy(cue) {
+    return [cue?.targetText, cue?.sourceText]
+      .filter(line => typeof line === "string" && line.trim())
+      .map(line => line.trim())
+      .join("\n");
+  }
+
+  function findCopyCueIndex(video) {
+    if (!video || cues.length === 0) return -1;
+    const activeIdx = activeSubtitleCueIndex(video);
+    if (activeIdx >= 0) return activeIdx;
+    const now = video.currentTime;
+    for (let i = cues.length - 1; i >= 0; i--) {
+      if (cues[i].end <= now) {
+        return now - cues[i].end <= 2.5 ? i : -1;
+      }
+    }
+    return -1;
+  }
+
   async function copySubtitleText(text) {
     try {
       if (navigator.clipboard?.writeText) {
@@ -3384,18 +3404,17 @@
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
     copyBtn.textContent = "Copy";
-    copyBtn.title = "Copy current bilingual subtitle";
+    copyBtn.title = "Copy current and previous bilingual subtitle";
     let copyResetTimer = null;
     let copyRequest = 0;
     copyBtn.addEventListener("click", async event => {
       event.stopPropagation();
       clearTimeout(copyResetTimer);
       const request = ++copyRequest;
-      const cue = cues[activeSubtitleCueIndex(getVideoElement())];
-      const text = [cue?.targetText, cue?.sourceText]
-        .filter(line => typeof line === "string" && line.trim())
-        .map(line => line.trim())
-        .join("\n");
+      const cueIdx = findCopyCueIndex(getVideoElement());
+      const prevCue = cueIdx > 0 ? cues[cueIdx - 1] : null;
+      const currentCue = cueIdx >= 0 ? cues[cueIdx] : null;
+      const text = [prevCue, currentCue].map(formatCueForCopy).filter(Boolean).join("\n\n");
       let label = "No sub";
       if (text) {
         try {
