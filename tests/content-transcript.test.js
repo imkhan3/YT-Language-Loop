@@ -92,7 +92,10 @@ function createHarness(options = {}) {
   let cachedVideo;
   let windowMessageListener;
   let stored = {};
-  let seekListener;
+  const videoListeners = new Map();
+  const emitVideo = type => {
+    for (const listener of Array.from(videoListeners.get(type) || [])) listener();
+  };
   let currentTime = 0;
   const audios = [];
   const video = {
@@ -101,13 +104,14 @@ function createHarness(options = {}) {
     muted: false,
     volume: 1,
     addEventListener(type, listener) {
-      if (type === "seeked") seekListener = listener;
+      if (!videoListeners.has(type)) videoListeners.set(type, new Set());
+      videoListeners.get(type).add(listener);
     },
-    removeEventListener() {},
+    removeEventListener(type, listener) { videoListeners.get(type)?.delete(listener); },
     get currentTime() { return currentTime; },
     set currentTime(value) {
       currentTime = value;
-      queueMicrotask(() => seekListener?.());
+      queueMicrotask(() => emitVideo("seeked"));
     }
   };
   const window = {
@@ -317,7 +321,10 @@ function createHarness(options = {}) {
         reloadCaptionsForCurrentVideo,
         parseSrt, parseSubtitles, segmentRawEvents, renderCustomSubtitle,
         stripNonSpeechAnnotations,
-        ensureHudMounted,
+        ensureHudMounted, attachVideoListeners, applyPassSettings,
+        statusText() { return hud.statusText?.textContent; },
+        setBothSubtitles() { settings.playbacks[0].subtitles = "both"; },
+        subtitleText() { return [hud.subtitleSourceLine.textContent, hud.subtitleTargetLine.textContent]; },
         settingsSnapshot() { return structuredClone(settings); },
         navigationState() { return { block: currentBlockIdx, pass: currentPassIdx }; },
         setLanguages(source, target) { settings.sourceLang = source; settings.targetLang = target; },
@@ -348,6 +355,7 @@ function createHarness(options = {}) {
     copied,
     audios,
     video,
+    emitVideo,
     window,
     player,
     documentElement,
@@ -1503,6 +1511,57 @@ test("seeks through block transitions and rejects invalid requests", async () =>
 
   h.hooks.seed("video1", []);
   assert.equal((await h.message({ type: "YTLL_SEEK_TO_TIME", time: 1 })).ok, false);
+});
+
+test("manual seeking updates the HUD and transcript before pass settings resolve", () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [
+    { start: 0, end: 2, sourceText: "first", targetText: "one" },
+    { start: 6, end: 8, sourceText: "second", targetText: "two" }
+  ], 1);
+  h.hooks.setEnabled(true);
+  h.hooks.attachVideoListeners();
+  h.hooks.setBothSubtitles();
+  h.hooks.setPass(1);
+  h.hooks.applyPassSettings(1);
+  assert.match(h.hooks.statusText(), /\(1\/2\).*Pass 2\//);
+  assert.equal(h.pageRequests.at(-1).action, "APPLY_PASS");
+  h.video.currentTime = 6;
+  h.emitVideo("seeking");
+  assert.match(h.hooks.statusText(), /\(2\/2\).*Pass 1\//);
+  assert.deepEqual(Array.from(h.hooks.subtitleText()), ["second", "two"]);
+  assert.equal(h.updates.at(-1).currentBlockIdx, 1);
+  h.emitVideo("seeked");
+  assert.equal(h.pageRequests.at(-1).action, "APPLY_PASS");
+  assert.match(h.hooks.statusText(), /\(2\/2\).*Pass 1\//);
+});
+
+test("transcript seeks map gaps to the preceding block until the next block starts", async () => {
+  const h = createHarness();
+  h.hooks.seed("video1", [
+    { start: 0, end: 2, sourceText: "first" },
+    { start: 6, end: 8, sourceText: "second" }
+  ], 1);
+  h.hooks.setPass(1);
+  await h.message({ type: "YTLL_SEEK_TO_TIME", time: 4 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plain(h.hooks.navigationState()), { block: 0, pass: 1 });
+  await h.message({ type: "YTLL_SEEK_TO_TIME", time: 5.75 });
+  assert.deepEqual(plain(h.hooks.navigationState()), { block: 1, pass: 0 });
+});
+
+test("transcript transitions publish the destination cue before pass settings resolve", async () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [
+    { start: 0, end: 2, sourceText: "first", targetText: "one" },
+    { start: 6, end: 8, sourceText: "second", targetText: "two" }
+  ], 1);
+  h.hooks.setEnabled(true);
+  h.hooks.setBothSubtitles();
+  await h.message({ type: "YTLL_SEEK_TO_TIME", time: 6 });
+  assert.equal(h.updates.at(-1).currentBlockIdx, 1);
+  assert.equal(h.updates.at(-1).activeCueIdx, 1);
+  assert.deepEqual(Array.from(h.hooks.subtitleText()), ["second", "two"]);
 });
 
 test("HUD subtitle controls navigate cues, preserve passes within blocks, and handle gaps and boundaries", async () => {

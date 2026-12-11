@@ -222,6 +222,8 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
         desired() { return Array.from(dubDesiredCueKeys); },
         currentResult() { return currentPassResult; },
         currentPass() { return currentPassIdx; },
+        currentBlock() { return currentBlockIdx; },
+        blockStart(index) { return blocks[index].start; },
         playbackRequest() { return dubPlaybackRequest; },
         activeAudio() { return dubAudio; },
         savedMute() { return videoMutedBeforeDub; },
@@ -1368,6 +1370,130 @@ test("ticker detects a manual jump beyond the transition grace distance", async 
   h.tick();
   assert.equal(h.hooks.currentPass(), 0);
   assert.equal(h.hooks.playbackRequest(), request + 2);
+});
+
+test("short cross-block seeks during grace reset the pass and apply its settings", async () => {
+  for (const method of ["events", "ticker", "ticker-while-seeking"]) {
+    const h = createHarness();
+    h.hooks.setup({ playbacks: passes, numPlaybacks: 3, subtitlesPerLoop: 1 }, { dubMode: "off" }, [
+      { start: 2, end: 2.6, sourceText: "first" },
+      { start: 3, end: 4, sourceText: "second" }
+    ]);
+    h.hooks.attachVideoListeners();
+    h.hooks.setTickerState("video1", true, true, false, false);
+    await h.hooks.runTransition(0, 1, 2);
+    assert.equal(h.video.playbackRate, 0.75);
+    h.advanceClock(500);
+    h.advanceTo(2.8);
+    if (method === "events") {
+      h.emitVideo("seeking");
+      assert.equal(h.hooks.currentBlock(), 1);
+      assert.equal(h.hooks.currentPass(), 0);
+      h.emitVideo("seeked");
+    } else {
+      h.video.seeking = method === "ticker-while-seeking";
+      h.tick();
+      if (h.video.seeking) {
+        h.video.seeking = false;
+        h.emitVideo("seeked");
+      }
+    }
+    assert.equal(h.hooks.currentBlock(), 1);
+    assert.equal(h.hooks.currentPass(), 0);
+    assert.equal(h.video.playbackRate, 1);
+  }
+});
+
+test("seeking to a block start switches blocks even when pre-roll overlaps the previous end", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes, numPlaybacks: 3, subtitlesPerLoop: 1 }, { dubMode: "off" }, [
+    { start: 2, end: 2.6, sourceText: "first" },
+    { start: 2.7, end: 4, sourceText: "second" }
+  ]);
+  h.hooks.attachVideoListeners();
+  h.hooks.setTickerState("video1", true, true, false, false);
+  await h.hooks.runTransition(0, 1, 2);
+  h.advanceClock(500);
+  h.advanceTo(h.hooks.blockStart(1));
+  h.emitVideo("seeking");
+  h.emitVideo("seeked");
+  assert.equal(h.hooks.currentBlock(), 1);
+  assert.equal(h.hooks.currentPass(), 0);
+  assert.equal(h.video.playbackRate, 1);
+});
+
+test("a short gap seek during grace does not loop the previous block", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes, numPlaybacks: 3, subtitlesPerLoop: 1 }, { dubMode: "off" }, [
+    { start: 2, end: 2.2, sourceText: "first" },
+    { start: 3.5, end: 4, sourceText: "second" }
+  ]);
+  h.hooks.attachVideoListeners();
+  h.hooks.setTickerState("video1", true, true, false, false);
+  h.video.paused = false;
+  await h.hooks.runTransition(0, 1, 2);
+  h.advanceClock(500);
+  h.advanceTo(2.5);
+  h.emitVideo("seeking");
+  h.emitVideo("seeked");
+  h.advanceTo(2.6);
+  h.tick();
+  assert.equal(h.video.currentTime, 2.6);
+  assert.equal(h.hooks.currentBlock(), 0);
+  assert.equal(h.hooks.currentPass(), 1);
+});
+
+test("manual and transcript gap seeks wait for the next block start without looping", async () => {
+  for (const method of ["manual", "transcript"]) {
+    const h = createHarness();
+    h.hooks.setup({ playbacks: passes, numPlaybacks: 3, subtitlesPerLoop: 1 }, { dubMode: "off" }, [
+      { start: 2, end: 10, sourceText: "first" },
+      { start: 18, end: 24, sourceText: "second" }
+    ]);
+    h.hooks.attachVideoListeners();
+    h.hooks.setTickerState("video1", true, true, false, false);
+    h.video.paused = false;
+    await h.hooks.runTransition(0, 1, 2);
+    h.advanceClock(500);
+    if (method === "manual") {
+      h.advanceTo(14);
+      h.emitVideo("seeking");
+      h.emitVideo("seeked");
+    } else {
+      assert.equal((await h.message({ type: "YTLL_SEEK_TO_TIME", time: 14 })).ok, true);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(h.hooks.currentBlock(), 0);
+    assert.equal(h.hooks.currentPass(), 1);
+    for (const time of [14.5, 15, 15.5, 16, 16.5, 17, 17.5]) {
+      h.advanceTo(time);
+      h.tick();
+      assert.equal(h.video.currentTime, time);
+      assert.equal(h.hooks.currentBlock(), 0);
+      assert.equal(h.hooks.currentPass(), 1);
+    }
+    h.advanceTo(h.hooks.blockStart(1));
+    h.tick();
+    assert.equal(h.hooks.currentBlock(), 1);
+    assert.equal(h.hooks.currentPass(), 0);
+    assert.equal(h.video.playbackRate, 1);
+  }
+});
+
+test("manual seeks do not change loop state while the loop is paused", () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes, numPlaybacks: 3, subtitlesPerLoop: 1 }, { dubMode: "off" }, [
+    { start: 2, end: 10, sourceText: "first" },
+    { start: 12, end: 16, sourceText: "second" }
+  ]);
+  h.hooks.attachVideoListeners();
+  h.hooks.setPass(1);
+  h.hooks.setTickerState("video1", true, false, false, false);
+  h.advanceTo(12);
+  h.emitVideo("seeking");
+  h.emitVideo("seeked");
+  assert.equal(h.hooks.currentBlock(), 0);
+  assert.equal(h.hooks.currentPass(), 1);
 });
 
 test("delayed keyframe seek 1.2s from the target does not restart the dub or pass", async () => {

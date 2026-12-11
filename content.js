@@ -78,6 +78,7 @@
   let transitionMutingVideo = false;
   let ignoreManualSeekUntil = 0;
   let manualSeeking = false;
+  let seekedPastBlockEnd = false;
   let lastTickTime = null;
   let lastProgrammaticSeekTo = null;
   let lastPostTransitionTime = null;
@@ -2629,6 +2630,7 @@
 
     currentPassResult = null;
     lastAppliedPassConfig = null;
+    updateHud();
     if (cfg.audioMode !== "target" && dubMuteActive) {
       setDubMuteActive(false, video, userMutedOverride, false);
     }
@@ -2742,9 +2744,11 @@
     stopDubPlayback(false);
 
     try {
+      const blockChanged = nextBlockIdx !== currentBlockIdx;
       currentBlockIdx = nextBlockIdx;
       currentPassIdx = nextPassIdx;
       currentPassResult = null;
+      seekedPastBlockEnd = seekTarget !== null && isTimeInBlockGap(nextBlockIdx, seekTarget);
       updateHud();
       renderCustomSubtitle();
       scheduleTranslationBatches();
@@ -2757,9 +2761,10 @@
         preloadNextDubCue(blk.subStartNum - 2);
       }
       const target = seekTarget === null ? null : Math.max(0, seekTarget);
-      if (target !== null) {
-        await seekAndWait(target);
-      }
+      const seekPromise = target === null ? null : seekAndWait(target);
+      if (seekPromise) renderCustomSubtitle();
+      if (blockChanged && settings.enabled && loopActive) notifyTranscriptUpdated();
+      if (seekPromise) await seekPromise;
 
       const res = await applyPassSettings(currentPassIdx, userMuted);
 
@@ -2827,11 +2832,40 @@
   function findBlockIndexForTime(timeSec) {
     if (blocks.length === 0) return 0;
     for (let i = 0; i < blocks.length; i++) {
+      if (i + 1 < blocks.length && timeSec >= blocks[i + 1].start) {
+        continue;
+      }
       if (timeSec <= blocks[i].end) {
+        return i;
+      }
+      if (i + 1 < blocks.length && timeSec < blocks[i + 1].start) {
         return i;
       }
     }
     return blocks.length - 1;
+  }
+
+  function isTimeInBlockGap(blockIdx, timeSec) {
+    const blk = blocks[blockIdx];
+    const nextBlk = blocks[blockIdx + 1];
+    return Boolean(blk && nextBlk && timeSec > blk.end && timeSec < nextBlk.start);
+  }
+
+  function syncStateForManualSeek(timeSec, { applySettings = false } = {}) {
+    if (!settings.enabled || !loopActive || blocks.length === 0) return;
+    const nextBlockIdx = findBlockIndexForTime(timeSec);
+    const blockChanged = nextBlockIdx !== currentBlockIdx;
+    if (blockChanged) {
+      currentBlockIdx = nextBlockIdx;
+      currentPassIdx = 0;
+      currentPassResult = null;
+    }
+    seekedPastBlockEnd = isTimeInBlockGap(currentBlockIdx, timeSec);
+    scheduleTranslationBatches();
+    updateHud();
+    renderCustomSubtitle();
+    if (blockChanged) notifyTranscriptUpdated();
+    if (applySettings) applyPassSettings(currentPassIdx);
   }
 
   function findBlockIndexForCueIndex(cueIdx) {
@@ -2927,6 +2961,7 @@
   }
 
   function rebuildBlocksAndSync() {
+    seekedPastBlockEnd = false;
     stopDubPlayback();
     clearDubAudioUrls();
     translationGeneration += 1;
@@ -3817,20 +3852,23 @@
 
       const nowTime = video.currentTime;
       const elapsed = nowTime - lastTickTime;
+      const nextBlockIdx = blocks.length > 0 ? findBlockIndexForTime(nowTime) : currentBlockIdx;
+      const blockChanged = nextBlockIdx !== currentBlockIdx;
+      const enteredGap = isTimeInBlockGap(currentBlockIdx, nowTime) && !seekedPastBlockEnd;
       if (
+        settings.enabled &&
+        loopActive &&
         blocks.length > 0 &&
         lastTickTime !== null &&
+        !manualSeeking &&
         !transitionInProgress &&
         programmaticSeekTarget === null &&
-        !isWithinProgrammaticSeekGrace(nowTime) &&
+        (blockChanged || enteredGap || !isWithinProgrammaticSeekGrace(nowTime)) &&
         (elapsed < -0.75 || elapsed > Math.max(0.75, (video.playbackRate || 1) * 0.5))
       ) {
         stopDubPlayback();
-        const nextBlockIdx = findBlockIndexForTime(nowTime);
-        if (nextBlockIdx !== currentBlockIdx) {
-          currentBlockIdx = nextBlockIdx;
-          currentPassIdx = 0;
-        }
+        if (video.seeking) manualSeeking = true;
+        syncStateForManualSeek(nowTime, { applySettings: blockChanged && !video.seeking });
       }
       lastTickTime = nowTime;
 
@@ -3870,6 +3908,20 @@
       }
 
       if (!blk) return;
+
+      if (seekedPastBlockEnd) {
+        if (nowTime <= blk.end) {
+          seekedPastBlockEnd = false;
+        } else if (blocks[currentBlockIdx + 1] && nowTime >= blocks[currentBlockIdx + 1].start) {
+          stopDubPlayback();
+          syncStateForManualSeek(nowTime, { applySettings: true });
+          return;
+        } else {
+          const passSpeed = computePassSpeed(currentPassIdx);
+          if (Math.abs(video.playbackRate - passSpeed) > 0.01) video.playbackRate = passSpeed;
+          return;
+        }
+      }
 
       // Enforce speed in case YouTube resets it
       const expectedSpeed = getDesiredVideoPlaybackRate(nowTime);
@@ -3984,23 +4036,21 @@
       if (dubMuteActive) applyDubAudioVolume(dubAudio, video);
     });
     video.addEventListener("seeking", () => {
+      const blockChanged = blocks.length > 0 && findBlockIndexForTime(video.currentTime) !== currentBlockIdx;
+      const enteredGap = isTimeInBlockGap(currentBlockIdx, video.currentTime) && !seekedPastBlockEnd;
       if (transitionInProgress || programmaticSeekTarget !== null ||
-          isWithinProgrammaticSeekGrace(video.currentTime)) return;
+          (!blockChanged && !enteredGap && isWithinProgrammaticSeekGrace(video.currentTime))) return;
       manualSeeking = true;
       stopDubPlayback();
-      if (blocks.length === 0) return;
-      const nextBlockIdx = findBlockIndexForTime(video.currentTime);
-      if (nextBlockIdx !== currentBlockIdx) {
-        currentBlockIdx = nextBlockIdx;
-        currentPassIdx = 0;
-        currentPassResult = null;
-      }
-      scheduleTranslationBatches();
+      syncStateForManualSeek(video.currentTime);
     });
     video.addEventListener("seeked", () => {
       if (transitionInProgress || programmaticSeekTarget !== null) return;
 
-      const isRecentProgrammaticSeek = isWithinProgrammaticSeekGrace(video.currentTime);
+      const blockChanged = blocks.length > 0 && findBlockIndexForTime(video.currentTime) !== currentBlockIdx;
+      const enteredGap = isTimeInBlockGap(currentBlockIdx, video.currentTime) && !seekedPastBlockEnd;
+      const isRecentProgrammaticSeek = !manualSeeking && !blockChanged && !enteredGap &&
+        isWithinProgrammaticSeekGrace(video.currentTime);
       if (isRecentProgrammaticSeek) {
         manualSeeking = false;
         lastTickTime = video.currentTime;
@@ -4008,16 +4058,7 @@
       }
       manualSeeking = false;
       lastTickTime = video.currentTime;
-      if (!settings.enabled || !loopActive || blocks.length === 0) return;
-
-      const nextBlockIdx = findBlockIndexForTime(video.currentTime);
-      if (nextBlockIdx !== currentBlockIdx) {
-        currentBlockIdx = nextBlockIdx;
-        currentPassIdx = 0;
-        currentPassResult = null;
-      }
-      scheduleTranslationBatches();
-      applyPassSettings(currentPassIdx);
+      syncStateForManualSeek(video.currentTime, { applySettings: true });
     });
     video.addEventListener("ended", () => {
       if (!settings.enabled || !loopActive || manualSeeking || transitionInProgress) return;
@@ -4067,6 +4108,7 @@
       transitionInProgress = false;
       ignoreManualSeekUntil = 0;
       manualSeeking = false;
+      seekedPastBlockEnd = false;
       lastTickTime = null;
       lastProgrammaticSeekTo = null;
       cues = [];
@@ -4118,6 +4160,7 @@
     transitionInProgress = false;
     ignoreManualSeekUntil = 0;
     manualSeeking = false;
+    seekedPastBlockEnd = false;
     lastTickTime = null;
     lastProgrammaticSeekTo = null;
     usingSrt = false;
@@ -4258,6 +4301,7 @@
     if (!videoId) {
       return { ok: false, reason: "Open a YouTube video before reloading captions" };
     }
+    seekedPastBlockEnd = false;
     resetTranslationState();
     notifyTranscriptUpdated();
     updateHud();
