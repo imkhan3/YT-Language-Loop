@@ -521,14 +521,14 @@ test("stopping, disabling dubbing, and large jumps cancel the dead-air boost", a
   jumped.tick();
   jumped.advanceTo(1.5);
   jumped.tick();
-  assert.equal(jumped.hooks.currentPass(), 0);
+  assert.equal(jumped.hooks.currentPass(), 1);
   assert.equal(jumped.hooks.boostActive(), false);
 
   const backwards = await startFinishedDub(cues, 1.5);
   backwards.tick();
   backwards.advanceTo(0.5);
   backwards.tick();
-  assert.equal(backwards.hooks.currentPass(), 0);
+  assert.equal(backwards.hooks.currentPass(), 1);
   assert.equal(backwards.hooks.boostActive(), false);
 });
 
@@ -1300,11 +1300,14 @@ test("delayed seek events and ticker jumps near a transition preserve the dub", 
   }
 });
 
-test("manual scrubs at least 1.8 seconds away or after grace reset the pass and dub", async () => {
+test("manual scrubs stop the dub and reset the pass only across blocks", async () => {
   for (const [elapsed, position] of [[500, 4], [2300, 2.5]]) {
     const h = createHarness();
-    const cues = [{ start: 2, end: 10, sourceText: "source", targetText: "target" }];
-    h.hooks.setup({ playbacks: passes, numPlaybacks: 3 },
+    const cues = [
+      { start: 2, end: 10, sourceText: "source", targetText: "target" },
+      { start: 12, end: 16, sourceText: "next", targetText: "next" }
+    ];
+    h.hooks.setup({ playbacks: passes, numPlaybacks: 3, subtitlesPerLoop: 1 },
       { dubMode: "force", azureKey: "key" }, cues);
     h.hooks.addUrl(0, "blob:first");
     h.hooks.attachVideoListeners();
@@ -1316,14 +1319,31 @@ test("manual scrubs at least 1.8 seconds away or after grace reset the pass and 
     const audio = h.hooks.activeAudio();
     audio.currentTime = 0.5;
     const request = h.hooks.playbackRequest();
+    const result = h.hooks.currentResult();
 
     h.advanceClock(elapsed);
     h.advanceTo(position);
     h.emitVideo("seeking");
-    assert.equal(h.hooks.currentPass(), 0);
+    assert.equal(h.hooks.currentPass(), 1);
+    assert.equal(h.hooks.currentResult(), result);
     assert.equal(h.hooks.playbackRequest(), request + 1);
     assert.equal(audio.currentTime, 0);
     assert.equal(audio.paused, true);
+    h.emitVideo("seeked");
+    assert.equal(h.hooks.currentPass(), 1);
+    assert.equal(h.video.playbackRate, 0.75);
+    await new Promise(resolve => setImmediate(resolve));
+
+    h.advanceTo(12);
+    h.emitVideo("seeking");
+    assert.equal(h.hooks.currentPass(), 0);
+    assert.equal(h.hooks.currentResult(), null);
+    h.emitVideo("seeked");
+    assert.equal(h.hooks.currentPass(), 0);
+    assert.equal(h.video.playbackRate, 1);
+
+    h.hooks.setPass(1);
+    h.advanceTo(4);
     h.emitVideo("seeked");
     assert.equal(h.hooks.currentPass(), 0);
   }
@@ -1331,8 +1351,9 @@ test("manual scrubs at least 1.8 seconds away or after grace reset the pass and 
 
 test("ticker detects a manual jump beyond the transition grace distance", async () => {
   const h = createHarness();
-  h.hooks.setup({ playbacks: passes, numPlaybacks: 3 }, { dubMode: "off" }, [
-    { start: 2, end: 10, sourceText: "source", targetText: "target" }
+  h.hooks.setup({ playbacks: passes, numPlaybacks: 3, subtitlesPerLoop: 1 }, { dubMode: "off" }, [
+    { start: 2, end: 10, sourceText: "source", targetText: "target" },
+    { start: 12, end: 16, sourceText: "next", targetText: "next" }
   ]);
   h.hooks.attachVideoListeners();
   h.hooks.setTickerState("video1", true, true, false, false);
@@ -1341,8 +1362,12 @@ test("ticker detects a manual jump beyond the transition grace distance", async 
   h.advanceTo(4.5);
   const request = h.hooks.playbackRequest();
   h.tick();
-  assert.equal(h.hooks.currentPass(), 0);
+  assert.equal(h.hooks.currentPass(), 1);
   assert.equal(h.hooks.playbackRequest(), request + 1);
+  h.advanceTo(12);
+  h.tick();
+  assert.equal(h.hooks.currentPass(), 0);
+  assert.equal(h.hooks.playbackRequest(), request + 2);
 });
 
 test("delayed keyframe seek 1.2s from the target does not restart the dub or pass", async () => {

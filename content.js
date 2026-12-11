@@ -2834,6 +2834,15 @@
     return blocks.length - 1;
   }
 
+  function findBlockIndexForCueIndex(cueIdx) {
+    for (let i = 0; i < blocks.length; i++) {
+      if (cueIdx >= blocks[i].subStartNum - 1 && cueIdx < blocks[i].subEndNum) {
+        return i;
+      }
+    }
+    return findBlockIndexForTime(cues[cueIdx]?.start ?? 0);
+  }
+
   function findCueIndexForTime(timeSec) {
     let low = 0;
     let high = cues.length - 1;
@@ -2878,7 +2887,7 @@
       targetIdx = found >= 0 ? found : 0;
     }
     const targetCue = cues[targetIdx];
-    const targetBlockIdx = findBlockIndexForTime(targetCue.start);
+    const targetBlockIdx = findBlockIndexForCueIndex(targetIdx);
     const nextPassIdx = targetBlockIdx === currentBlockIdx ? currentPassIdx : 0;
     runTransition(targetBlockIdx, nextPassIdx, targetCue.start);
     scheduleTranslationBatches();
@@ -3798,8 +3807,11 @@
         (elapsed < -0.75 || elapsed > Math.max(0.75, (video.playbackRate || 1) * 0.5))
       ) {
         stopDubPlayback();
-        currentBlockIdx = findBlockIndexForTime(nowTime);
-        currentPassIdx = 0;
+        const nextBlockIdx = findBlockIndexForTime(nowTime);
+        if (nextBlockIdx !== currentBlockIdx) {
+          currentBlockIdx = nextBlockIdx;
+          currentPassIdx = 0;
+        }
       }
       lastTickTime = nowTime;
 
@@ -3958,8 +3970,12 @@
       manualSeeking = true;
       stopDubPlayback();
       if (blocks.length === 0) return;
-      currentBlockIdx = findBlockIndexForTime(video.currentTime);
-      currentPassIdx = 0;
+      const nextBlockIdx = findBlockIndexForTime(video.currentTime);
+      if (nextBlockIdx !== currentBlockIdx) {
+        currentBlockIdx = nextBlockIdx;
+        currentPassIdx = 0;
+        currentPassResult = null;
+      }
       scheduleTranslationBatches();
     });
     video.addEventListener("seeked", () => {
@@ -3975,11 +3991,14 @@
       lastTickTime = video.currentTime;
       if (!settings.enabled || !loopActive || blocks.length === 0) return;
 
-      currentBlockIdx = findBlockIndexForTime(video.currentTime);
-      currentPassIdx = 0;
-      currentPassResult = null;
+      const nextBlockIdx = findBlockIndexForTime(video.currentTime);
+      if (nextBlockIdx !== currentBlockIdx) {
+        currentBlockIdx = nextBlockIdx;
+        currentPassIdx = 0;
+        currentPassResult = null;
+      }
       scheduleTranslationBatches();
-      applyPassSettings(0);
+      applyPassSettings(currentPassIdx);
     });
     video.addEventListener("ended", () => {
       if (!settings.enabled || !loopActive || manualSeeking || transitionInProgress) return;
@@ -4319,7 +4338,8 @@
         return { ok: false, reason: "A valid time and loaded subtitles are required." };
       }
       const blockIdx = findBlockIndexForTime(message.time);
-      runTransition(blockIdx, 0, message.time);
+      const nextPassIdx = blockIdx === currentBlockIdx ? currentPassIdx : 0;
+      runTransition(blockIdx, nextPassIdx, message.time);
       scheduleTranslationBatches();
       return { ok: true };
     }

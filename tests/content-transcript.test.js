@@ -277,6 +277,7 @@ function createHarness(options = {}) {
           verifiedCaps = { videoId: currentVideoId, sourceLang: settings.sourceLang, targetLang: settings.targetLang, caps };
         },
         setBlock(index) { currentBlockIdx = index; },
+        setPass(index) { currentPassIdx = index; },
         disableLoop() { loopActive = false; },
         setDubEnabled() { ttsSettings.dubMode = "force"; ttsSettings.azureKey = "key"; },
         prepareDub() {
@@ -1442,8 +1443,13 @@ test("seeks through block transitions and rejects invalid requests", async () =>
   assert.deepEqual(plain(await h.message({ type: "YTLL_SEEK_TO_TIME", time: NaN })), {
     ok: false, reason: "A valid time and loaded subtitles are required."
   });
+  h.hooks.setPass(1);
+  assert.deepEqual(plain(await h.message({ type: "YTLL_SEEK_TO_TIME", time: 1 })), { ok: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plain(h.hooks.navigationState()), { block: 0, pass: 1 });
   assert.deepEqual(plain(await h.message({ type: "YTLL_SEEK_TO_TIME", time: 4.5 })), { ok: true });
   assert.equal(h.video.currentTime, 4.5);
+  assert.deepEqual(plain(h.hooks.navigationState()), { block: 1, pass: 0 });
   const payload = await h.message({ type: "YTLL_GET_TRANSCRIPT" });
   assert.equal(payload.currentBlockIdx, 1);
   assert.equal(payload.activeCueIdx, 2);
@@ -1482,8 +1488,11 @@ test("HUD subtitle controls navigate cues, preserve passes within blocks, and ha
       assert.equal(h.video.currentTime, time);
     };
 
-    await click(next); check(0, 0, 1);
-    await click(next); check(0, 0, 3);
+    h.hooks.setPass(1);
+    await click(next); check(0, 1, 1);
+    await click(next); check(0, 1, 3);
+    await click(prev); check(0, 1, 1);
+    await click(next); check(0, 1, 3);
     await click(next); check(1, 0, 6);
     await click(prev); check(0, 0, 3);
     await click(prev); check(0, 0, 1);
@@ -1503,6 +1512,25 @@ test("HUD subtitle controls navigate cues, preserve passes within blocks, and ha
     await click(next);
     assert.equal(h.video.currentTime, 6);
   }
+});
+
+test("subtitle stepping finds the target block by cue index when cues overlap", async () => {
+  const h = createHarness({ player: true });
+  h.hooks.seed("video1", [
+    { start: 0, end: 3, sourceText: "one", targetText: "one" },
+    { start: 0, end: 4, sourceText: "two", targetText: "two" }
+  ], 1);
+  h.hooks.ensureHudMounted();
+  const root = h.player.children.find(child => child.id === "yt-lang-loop-hud");
+  const actions = root.children.find(child => child.className === "ytll-actions");
+  const prev = actions.children.find(child => child.textContent === "◀ Sub");
+  h.hooks.setBlock(1);
+  h.hooks.setPass(1);
+  h.video.currentTime = 3.5;
+  prev.dispatchBubbling("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plain(h.hooks.navigationState()), { block: 0, pass: 0 });
+  assert.equal(h.video.currentTime, 0);
 });
 
 test("HUD segment controls navigate blocks and reset passes", async () => {
