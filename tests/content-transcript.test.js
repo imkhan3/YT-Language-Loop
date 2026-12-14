@@ -79,6 +79,7 @@ function createHarness(options = {}) {
   let clipboardFallbackOk = true;
   let openSettings = async () => ({ ok: true });
   let storageError = null;
+  let storageWriteWait = async () => {};
   let mobile = Boolean(options.mobile);
   let messageListener;
   let storageListener;
@@ -203,6 +204,7 @@ function createHarness(options = {}) {
         async set(value) {
           if (storageError) throw storageError;
           storageWrites.push(structuredClone(value));
+          await storageWriteWait(value);
         }
       },
       onChanged: { addListener(listener) { storageListener = listener; } }
@@ -377,6 +379,7 @@ function createHarness(options = {}) {
     setCapabilities(fn) { capabilities = fn; },
     setOpenSettings(fn) { openSettings = fn; },
     setStorageError(error) { storageError = error; },
+    setStorageWriteWait(fn) { storageWriteWait = fn; },
     setPageResult(result) { pageResult = result; },
     setFetchCaptions(fn) { fetchCaptions = fn; },
     setFetchHumanCaptions(fn) { fetchHumanCaptions = fn; },
@@ -1771,12 +1774,18 @@ test("mobile speed controls adjust only the current pass, persist, and avoid rea
   assert.equal(h.storageWrites.at(-1).settings.playbacks[1].speed, 0.75);
   for (let i = 0; i < 12; i++) dec.dispatchBubbling("click");
   assert.equal(h.video.playbackRate, 0.25);
-  for (let i = 0; i < 40; i++) inc.dispatchBubbling("click");
-  assert.equal(h.video.playbackRate, 2);
+  for (let i = 0; i < 36; i++) inc.dispatchBubbling("click");
+  assert.equal(h.video.playbackRate, 2.05);
+  assert.equal(h.storageWrites.at(-1).settings.playbacks[1].speed, 2.05);
+  for (let i = 0; i < 29; i++) inc.dispatchBubbling("click");
+  assert.equal(h.storageWrites.at(-1).settings.playbacks[1].speed, 3.5);
+  for (let i = 0; i < 15; i++) inc.dispatchBubbling("click");
+  assert.equal(h.video.playbackRate, 4);
+  assert.equal(h.storageWrites.at(-1).settings.playbacks[1].speed, 4);
   const saved = h.storageWrites.at(-1).settings;
   h.changeSettings(saved);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(h.video.playbackRate, 2);
+  assert.equal(h.video.playbackRate, 4);
   assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, 0);
   assert.equal(bubbled, 0);
 
@@ -1818,13 +1827,157 @@ test("mobile speed changes recalculate a playing dub without interrupting it", a
   assert.equal(audio.src, src);
   assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, 0);
 
+  h.hooks.setPlaybacks([{ audio: "target", subtitles: "target", speed: 3 }]);
+  inc.dispatchBubbling("click");
+  assert.equal(h.video.playbackRate, 3.05);
+  assert.equal(audio.playbackRate, 4);
   h.hooks.setOverflowBehavior("wait");
   inc.dispatchBubbling("click");
-  assert.equal(audio.playbackRate, 1.1);
+  assert.equal(audio.playbackRate, 3.1);
   h.hooks.finishDubForBoost();
+  h.hooks.setPlaybacks([{ audio: "target", subtitles: "target", speed: 1.1 }]);
   inc.dispatchBubbling("click");
   assert.equal(h.video.playbackRate, 2.5);
   assert.equal(h.storageWrites.at(-1).settings.playbacks[0].speed, 1.15);
+});
+
+test("mobile language swap flips passes and reparses manual SRT without duplicate pass application", async () => {
+  for (const raw of ["1\n00:00:00,000 --> 00:00:02,000\nHello\nمرحبا", ""]) {
+    const h = createHarness({ player: true, mobile: true });
+    h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "Hello", targetText: "مرحبا" }]);
+    h.hooks.loadManualSrt(raw, raw ? null :
+      [{ start: 0, end: 2, sourceText: "Hello", targetText: "مرحبا" }]);
+    h.hooks.setPlaybacks([
+      { audio: "target", subtitles: "source", speed: 1 },
+      { audio: "source", subtitles: "both", speed: 3.5 },
+      { audio: "target", subtitles: "off", speed: 1 }
+    ]);
+    h.hooks.setEnabled(true);
+    h.hooks.ensureHudMounted();
+    const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+    const actions = root.children.find(child => child.className === "ytll-actions");
+    const button = actions.children.find(child => child.title === "Swap target and source languages");
+    assert.equal(button.className, "ytll-mobile-only");
+    assert.equal(button["aria-label"], button.title);
+    assert.equal(actions.children.at(-2), button);
+    assert.equal(button.textContent, "⇄ EN→AR");
+    let bubbled = 0;
+    root.addEventListener("click", () => { bubbled++; });
+    button.dispatchBubbling("click");
+    await new Promise(resolve => setImmediate(resolve));
+    const saved = h.storageWrites.find(write => write.settings).settings;
+    assert.equal(saved.sourceLang, "ar");
+    assert.equal(saved.targetLang, "en");
+    assert.deepEqual(saved.playbacks, [
+      { audio: "source", subtitles: "target", speed: 1 },
+      { audio: "target", subtitles: "both", speed: 3.5 },
+      { audio: "source", subtitles: "off", speed: 1 }
+    ]);
+    assert.equal(button.textContent, "⇄ AR→EN");
+    assert.equal(h.hooks.currentCues()[0].sourceText, "مرحبا");
+    assert.equal(h.hooks.currentCues()[0].targetText, "Hello");
+    assert.equal(bubbled, 0);
+    const count = h.pageRequests.filter(request => request.action === "APPLY_PASS").length;
+    h.changeSettings(saved);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, count);
+    assert.equal(button.textContent, "⇄ AR→EN");
+  }
+});
+
+test("mobile language swap reloads non-SRT captions with the swapped source despite stale stored settings", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "stale", targetText: "old" }]);
+  h.hooks.setEnabled(true);
+  h.setStored({ settings: { sourceLang: "en", targetLang: "ar" } });
+  const raw = JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 2000, segs: [{ utf8: "مرحبا" }] }] });
+  h.setFetchCaptions(async () => ({ ok: true, raw }));
+  h.hooks.ensureHudMounted();
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const button = root.children.find(child => child.className === "ytll-actions").children
+    .find(child => child.title === "Swap target and source languages");
+  button.dispatchBubbling("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.pageRequests.find(request => request.action === "FETCH_SOURCE_EVENTS").payload.langCode, "ar");
+  assert.equal(h.hooks.currentCues()[0].sourceText, "مرحبا");
+  assert.equal(h.hooks.settingsSnapshot().sourceLang, "ar");
+  assert.equal(h.hooks.settingsSnapshot().targetLang, "en");
+  assert.equal(button.textContent, "⇄ AR→EN");
+  const generated = h.pageRequests.find(request => request.action === "GENERATE_BILINGUAL_SRT");
+  assert.equal(generated.payload.sourceLang, "ar");
+  assert.equal(generated.payload.targetLang, "en");
+  const count = h.pageRequests.filter(request => request.action === "APPLY_PASS").length;
+  h.changeSettings(h.storageWrites.find(write => write.settings).settings);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, count);
+});
+
+test("language swap reports save failures and restores the previous direction", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "Hello", targetText: "مرحبا" }]);
+  h.hooks.loadManualSrt("", [{ start: 0, end: 2, sourceText: "Hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.setStorageError(new Error("Storage unavailable"));
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const button = root.children.find(child => child.className === "ytll-actions").children
+    .find(child => child.title === "Swap target and source languages");
+  button.dispatchBubbling("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(button.textContent, "⇄ EN→AR");
+  assert.equal(h.hooks.settingsSnapshot().sourceLang, "en");
+  assert.equal(h.hooks.settingsSnapshot().targetLang, "ar");
+  assert.equal(h.hooks.currentCues()[0].sourceText, "Hello");
+  assert.match((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).dubError, /Storage unavailable/);
+});
+
+test("language swap ignores repeated clicks while saving", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "Hello", targetText: "مرحبا" }]);
+  h.hooks.loadManualSrt("", [{ start: 0, end: 2, sourceText: "Hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  let finishSave;
+  h.setStorageWriteWait(value => value.settings
+    ? new Promise(resolve => { finishSave = resolve; }) : Promise.resolve());
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const button = root.children.find(child => child.className === "ytll-actions").children
+    .find(child => child.title === "Swap target and source languages");
+  button.dispatchBubbling("click");
+  button.dispatchBubbling("click");
+  assert.equal(h.storageWrites.filter(write => write.settings).length, 1);
+  finishSave();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(button.textContent, "⇄ AR→EN");
+  assert.equal(button.disabled, false);
+  assert.equal(h.hooks.currentCues()[0].sourceText, "مرحبا");
+});
+
+test("a failed swap restarts an interrupted caption load in the original language", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", []);
+  h.hooks.setEnabled(true);
+  h.hooks.setTranslationKey("key");
+  h.setStorageError(new Error("Storage unavailable"));
+  const raw = JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 2000, segs: [{ utf8: "Hello" }] }] });
+  h.setFetchCaptions(async () => ({ ok: true, raw }));
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const button = root.children.find(child => child.className === "ytll-actions").children
+    .find(child => child.title === "Swap target and source languages");
+  button.dispatchBubbling("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.pageRequests.find(request => request.action === "FETCH_SOURCE_EVENTS").payload.langCode, "en");
+  assert.equal(h.hooks.currentCues()[0].sourceText, "Hello");
+  assert.equal(button.textContent, "⇄ EN→AR");
+  assert.match((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).dubError, /Storage unavailable/);
+});
+
+test("an external language change updates the mobile swap label even when disabled", () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", []);
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const button = root.children.find(child => child.className === "ytll-actions").children
+    .find(child => child.title === "Swap target and source languages");
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), sourceLang: "fr", targetLang: "en" });
+  assert.equal(button.textContent, "⇄ FR→EN");
 });
 
 test("publishes loaded SRT cues and generated translations", async () => {

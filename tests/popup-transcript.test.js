@@ -687,8 +687,15 @@ test("per-playback speed steppers avoid float drift and clamp", async () => {
   assert.equal(h.stored.settings.playbacks[0].speed, 0.75);
   for (let i = 0; i < 12; i++) await findByLabel(list, "Decrease Playback 1 speed").dispatch("click");
   assert.equal(h.stored.settings.playbacks[0].speed, 0.25);
-  for (let i = 0; i < 40; i++) await findByLabel(list, "Increase Playback 1 speed").dispatch("click");
-  assert.equal(h.stored.settings.playbacks[0].speed, 2);
+  for (let i = 0; i < 80; i++) await findByLabel(list, "Increase Playback 1 speed").dispatch("click");
+  assert.equal(h.stored.settings.playbacks[0].speed, 4);
+  const input = findById(list, "speed-0");
+  assert.equal(input.max, "4.0");
+  input.value = "3.5";
+  await input.dispatch("input");
+  assert.equal(h.stored.settings.playbacks[0].speed, 3.5);
+  await input.dispatch("change");
+  assert.equal(h.stored.settings.playbacks[0].speed, 3.5);
 });
 
 test("external playback changes refresh rows and survive a later settings save", async () => {
@@ -699,14 +706,14 @@ test("external playback changes refresh rows and survive a later settings save",
   await h.hooks.init();
   const list = h.element("playback-list");
   h.changeStoredSettings({ numPlaybacks: 2, playbacks: [
-    { audio: "target", subtitles: "target", speed: 1.15 },
-    { audio: "source", subtitles: "both", speed: 2.5 }
+    { audio: "target", subtitles: "target", speed: 3.25 },
+    { audio: "source", subtitles: "both", speed: 4.5 }
   ] });
-  assert.equal(findById(list, "speed-0").value, "1.15");
-  assert.equal(findById(list, "speed-1").value, "2.00");
+  assert.equal(findById(list, "speed-0").value, "3.25");
+  assert.equal(findById(list, "speed-1").value, "4.00");
   h.element("subtitlesPerLoop").value = "4";
   await h.element("subtitlesPerLoop").dispatch("change");
-  assert.deepEqual(h.stored.settings.playbacks.map(pb => pb.speed), [1.15, 2]);
+  assert.deepEqual(h.stored.settings.playbacks.map(pb => pb.speed), [3.25, 4]);
 
   h.changeStoredSettings({ numPlaybacks: 1, playbacks: [
     { audio: "target", subtitles: "target", speed: 0.9 }
@@ -716,7 +723,41 @@ test("external playback changes refresh rows and survive a later settings save",
   assert.equal(findById(list, "speed-1"), null);
   h.element("numPlaybacks").value = "2";
   await h.element("numPlaybacks").dispatch("change");
-  assert.equal(h.stored.settings.playbacks[1].speed, 2);
+  assert.equal(h.stored.settings.playbacks[1].speed, 4);
+});
+
+test("external language swaps update an open popup's languages, voice, labels and later saves", async () => {
+  const h = createHarness({
+    settings: { targetLang: "ar", sourceLang: "en", numPlaybacks: 1, playbacks: [
+      { audio: "target", subtitles: "both", speed: 3.25 }
+    ] },
+    ttsSettings: { voicesByLang: { ar: "ar-SA-ZariyahNeural", en: "en-US-AvaNeural" } }
+  }, true);
+  await h.hooks.init();
+  h.sent.length = 0;
+  h.changeStoredSettings({ targetLang: "en", sourceLang: "ar", numPlaybacks: 1, playbacks: [
+    { audio: "source", subtitles: "both", speed: 3.25 }
+  ] });
+  assert.equal(h.element("targetLang").value, "en");
+  assert.equal(h.element("sourceLang").value, "ar");
+  assert.equal(h.element("azureVoice").value, "en-US-AvaNeural");
+  let labels = descendantText(h.element("playback-list"));
+  assert.ok(labels.includes("Target (en)"));
+  assert.ok(labels.includes("Source (ar)"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(h.sent.some(message => message.type === "YTLL_GET_VIDEO_STATUS" &&
+    message.sourceLang === "ar" && message.targetLang === "en"));
+  h.element("subtitlesPerLoop").value = "4";
+  await h.element("subtitlesPerLoop").dispatch("change");
+  assert.equal(h.stored.settings.targetLang, "en");
+  assert.equal(h.stored.settings.sourceLang, "ar");
+  assert.equal(h.stored.settings.playbacks[0].audio, "source");
+
+  h.changeStoredSettings({ targetLang: "en", sourceLang: "fr", numPlaybacks: 1,
+    playbacks: h.stored.settings.playbacks });
+  labels = descendantText(h.element("playback-list"));
+  assert.ok(labels.includes("Source (fr)"));
+  assert.equal(h.element("azureVoice").value, "en-US-AvaNeural");
 });
 
 test("changing languages or resetting refreshes cache status for the current pair", async () => {

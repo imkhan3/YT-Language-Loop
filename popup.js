@@ -136,7 +136,7 @@ function clamp(val, min, max, fallback) {
 }
 
 function normalizeSpeed(val, fallback = 1.0) {
-  const clamped = clamp(Number(val), 0.25, 2.0, fallback);
+  const clamped = clamp(Number(val), 0.25, 4.0, fallback);
   return Math.round(clamped * 100) / 100;
 }
 
@@ -793,13 +793,13 @@ function renderPlaybacks() {
     speedInput.id = `speed-${i}`;
     speedInput.className = "speed-input";
     speedInput.min = "0.25";
-    speedInput.max = "2.0";
+    speedInput.max = "4.0";
     speedInput.step = "0.05";
     speedInput.value = normalizeSpeed(pb.speed, 1.0).toFixed(2);
 
     speedInput.addEventListener("input", () => {
       const parsed = parseFloat(speedInput.value);
-      if (!Number.isNaN(parsed) && parsed >= 0.25 && parsed <= 2.0) {
+      if (!Number.isNaN(parsed) && parsed >= 0.25 && parsed <= 4.0) {
         playbackCache[i].speed = normalizeSpeed(parsed, 1.0);
         saveSettings();
       }
@@ -984,6 +984,20 @@ function bindEvents() {
     state.mobileTabTopPct = typeof saved.mobileTabTopPct === "number" && Number.isFinite(saved.mobileTabTopPct)
       ? clamp(saved.mobileTabTopPct, 12, 88, 50) : 50;
     state.hudMinimized = saved.hudMinimized === true;
+    const nextTargetLang = typeof saved.targetLang === "string" && saved.targetLang
+      ? saved.targetLang : state.targetLang;
+    const nextSourceLang = typeof saved.sourceLang === "string" && saved.sourceLang
+      ? saved.sourceLang : state.sourceLang;
+    const targetChanged = nextTargetLang !== state.targetLang;
+    const langsChanged = targetChanged || nextSourceLang !== state.sourceLang;
+    if (langsChanged) {
+      state.targetLang = nextTargetLang;
+      state.sourceLang = nextSourceLang;
+      els.targetLang.value = state.targetLang;
+      els.sourceLang.value = state.sourceLang;
+      if (targetChanged) switchVoiceForTargetLanguage();
+      refreshVideoCacheStatus();
+    }
     const count = typeof saved.numPlaybacks === "number"
       ? clamp(saved.numPlaybacks, 1, 10, 3) : state.numPlaybacks;
     const playbacks = Array.isArray(saved.playbacks)
@@ -991,8 +1005,9 @@ function bindEvents() {
         typeof saved.firstSpeed === "number" ? saved.firstSpeed : 1.0,
         typeof saved.speedIncrement === "number" ? saved.speedIncrement : 0)
       : null;
-    if (count !== state.numPlaybacks ||
-        (playbacks && JSON.stringify(playbacks) !== JSON.stringify(state.playbacks))) {
+    const playbacksChanged = count !== state.numPlaybacks ||
+      (playbacks && JSON.stringify(playbacks) !== JSON.stringify(state.playbacks));
+    if (playbacksChanged) {
       state.numPlaybacks = count;
       if (playbacks) {
         playbacks.forEach((pb, idx) => { playbackCache[idx] = pb; });
@@ -1000,8 +1015,8 @@ function bindEvents() {
       ensurePlaybackCacheSize(count);
       state.playbacks = playbackCache.slice(0, count);
       els.numPlaybacks.value = count;
-      renderPlaybacks();
     }
+    if (playbacksChanged || langsChanged) renderPlaybacks();
   });
   if (isSidebar) {
     browser.tabs?.onActivated?.addListener(() => {
