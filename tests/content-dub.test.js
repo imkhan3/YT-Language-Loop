@@ -230,6 +230,21 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
         blockStart(index) { return blocks[index].start; },
         playbackRequest() { return dubPlaybackRequest; },
         activeAudio() { return dubAudio; },
+        preloadDeck() { return preloadAudio; },
+        swapDecks() { const previous = dubAudio; dubAudio = preloadAudio; preloadAudio = previous; },
+        setDubMute(value) { dubMuteActive = value; },
+        startDubCue,
+        loadGroupForPlayback(index, loaded = true) {
+          const group = buildDubPhraseGroups(blocks[currentBlockIdx])[index];
+          activeDubCueIdx = group.cueIndices[0];
+          activeDubGroup = group;
+          activeDubPassIdx = currentPassIdx;
+          activeDubCueKey = group.key;
+          loadedDubCueKey = loaded ? group.key : "";
+          startingDubCueKey = "";
+          dubAudioUrls.set(group.key, "blob:group");
+          return group.key;
+        },
         savedMute() { return videoMutedBeforeDub; },
         activeCue() { return activeDubCueIdx; },
         boostActive() { return deadAirBoostActive; },
@@ -2210,6 +2225,114 @@ test("unlock restores the scaled volume when playback changes during the unlock"
   assert.equal(audio.volume, 0.4);
 });
 
+test("a stale unlock keeps the swapped-out deck paused", async () => {
+  const h = createHarness();
+  const cues = [{ start: 0, end: 2, sourceText: "source", targetText: "target" }];
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" }, cues);
+  h.hooks.setRetainedCues(0, 0, 0, 0);
+  const oldDeck = h.hooks.activeAudio();
+  oldDeck.src = "blob:old";
+  let finish;
+  oldDeck.play = () => new Promise(resolve => { oldDeck.paused = false; finish = resolve; });
+  h.hooks.unlockDubAudio();
+  h.hooks.stopDubPlayback(false);
+  h.hooks.swapDecks();
+  assert.notEqual(h.hooks.activeAudio(), oldDeck);
+  oldDeck.paused = false;
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(oldDeck.paused, true);
+});
+
+test("startDubCue pauses audio whose play resolves after the deck was swapped", async () => {
+  const h = createHarness();
+  const cues = [{ start: 0, end: 2, sourceText: "source", targetText: "target" }];
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" }, cues);
+  h.hooks.setPass(1);
+  const key = h.hooks.loadGroupForPlayback(0, false);
+  h.video.paused = false;
+  const resolvers = [];
+  for (const deck of [h.hooks.activeAudio(), h.hooks.preloadDeck()]) {
+    deck.play = () => new Promise(resolve => { deck.paused = false; resolvers.push(resolve); });
+  }
+  h.hooks.startDubCue(cues[0], key, h.video);
+  await new Promise(resolve => setImmediate(resolve));
+  const started = h.hooks.activeAudio();
+  assert.equal(started.paused, false);
+  h.hooks.stopDubPlayback(false);
+  h.hooks.swapDecks();
+  started.paused = false;
+  resolvers.forEach(resolve => resolve());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(started.paused, true);
+});
+
+test("syncDubPlayback pauses a stale deck when its resumed play resolves late", async () => {
+  const h = createHarness();
+  const cues = [{ start: 0, end: 2, sourceText: "source", targetText: "target" }];
+  h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "key" }, cues);
+  h.hooks.setPass(1);
+  h.hooks.loadGroupForPlayback(0);
+  h.advanceTo(0.5);
+  h.video.paused = false;
+  const deck = h.hooks.activeAudio();
+  const other = h.hooks.preloadDeck();
+  other.paused = false;
+  let finish;
+  deck.play = () => new Promise(resolve => { deck.paused = false; finish = resolve; });
+  h.hooks.syncDubPlayback(h.video);
+  assert.equal(other.paused, true);
+  h.hooks.stopDubPlayback(false);
+  h.hooks.swapDecks();
+  deck.paused = false;
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(deck.paused, true);
+});
+
+test("ticker re-mutes a video unmuted without a volumechange during an AI dub pass", async () => {
+  const h = await startFinishedDub([
+    { start: 0, end: 3, sourceText: "first", targetText: "first" }
+  ]);
+  h.hooks.setDubMute(true);
+  h.video.muted = false;
+  h.tick();
+  assert.equal(h.video.muted, true);
+  assert.equal(h.hooks.savedMute(), false);
+});
+
+test("runTransition play resolution re-mutes a video flipped unmuted during an AI dub pass", async () => {
+  const h = createHarness();
+  h.hooks.setup({ sourceLang: "ar", targetLang: "en", playbacks: passes },
+    { dubMode: "force", azureKey: "key" }, [
+      { start: 0, end: 2, sourceText: "source", targetText: "target" }
+    ]);
+  h.setPageHandler(async () => ({
+    audioRes: { ok: true, unchanged: true }, subRes: { ok: true },
+    caps: { audioTrackCount: 2, hasTargetAudio: true }
+  }));
+  h.hooks.attachVideoListeners();
+  await h.hooks.applyPassSettings(0);
+  h.video.paused = false;
+  h.video.play = () => Promise.resolve().then(() => {
+    h.video.paused = false;
+    h.video.muted = false;
+  });
+  await h.hooks.runTransition(0, 1, 0);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.video.muted, true);
+});
+
+test("APPLY_PASS does not unmute the player while capabilities are unresolved for an AI dub pass", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "auto", azureKey: "key" }, []);
+  h.hooks.setPass(1);
+  h.hooks.attachVideoListeners();
+  await h.hooks.applyPassSettings(1);
+  const request = h.sent.find(message => message.action === "APPLY_PASS");
+  assert.equal(request.payload.unmutePlayer, false);
+});
+
 test("cueTargetText skips unspeakable cues (only non-speech tags) silently", () => {
   const h = createHarness();
   const cues = [
@@ -2224,3 +2347,4 @@ test("cueTargetText skips unspeakable cues (only non-speech tags) silently", () 
   assert.equal(h.hooks.cueTargetText(cues[1]), "");
   assert.equal(h.hooks.cueTargetText(cues[2]), "");
 });
+

@@ -1,4 +1,7 @@
 (() => {
+  if (window.__ytLangLoopContentLoaded) return;
+  window.__ytLangLoopContentLoaded = true;
+
   const SOURCE_PAGE = "yt-lang-loop-page";
   const SOURCE_CONTENT = "yt-lang-loop-content";
 
@@ -1069,8 +1072,9 @@
     audio.volume = 0;
 
     const finishUnlock = (unlocked) => {
-      if (requestId === dubPlaybackRequest) {
-        audio.pause?.();
+      const isStale = requestId !== dubPlaybackRequest || audio !== dubAudio;
+      audio.pause?.();
+      if (!isStale) {
         if (keepCurrentSource) {
           audio.currentTime = previousTime;
         } else {
@@ -1080,9 +1084,9 @@
         }
       }
       audio.muted = previousMuted;
-      if (requestId === dubPlaybackRequest) audio.volume = previousVolume;
+      if (!isStale) audio.volume = previousVolume;
       else applyDubAudioVolume(audio, getVideoElement());
-      if (unlocked) {
+      if (unlocked && !isStale) {
         const wasBlocked = dubAudioPlayBlocked;
         dubAudioUnlocked = true;
         dubAudioPlayBlocked = false;
@@ -2400,9 +2404,10 @@
       finishedDubCueKey = "";
       loadedDubCueKey = key;
       if (typeof audio.play !== "function") throw new Error("Synthesized audio playback is unavailable");
+      if (preloadAudio && preloadAudio !== audio) preloadAudio.pause?.();
       await audio.play();
-      if (requestId !== dubPlaybackRequest) {
-        if (audio !== dubAudio || !loadedDubCueKey) audio.pause?.();
+      if (requestId !== dubPlaybackRequest || audio !== dubAudio) {
+        audio.pause?.();
         return;
       }
       dubAudioUnlocked = true;
@@ -2538,8 +2543,14 @@
         const requestId = dubPlaybackRequest;
         keepAudioPipelineWarm();
         applyDubAudioVolume(audio, video);
+        if (preloadAudio && preloadAudio !== audio) preloadAudio.pause?.();
         Promise.resolve(audio.play?.()).then(() => {
-          if (requestId !== dubPlaybackRequest || audio !== dubAudio || loadedDubCueKey !== key) return;
+          if (requestId !== dubPlaybackRequest || audio !== dubAudio || loadedDubCueKey !== key) {
+            if (audio !== dubAudio || !loadedDubCueKey || requestId !== dubPlaybackRequest) {
+              audio.pause?.();
+            }
+            return;
+          }
           dubAudioUnlocked = true;
           dubAudioPlayBlocked = false;
           if (dubFeedbackIsError) clearDubFeedback();
@@ -2637,7 +2648,13 @@
     if (!dubMuteActive && !transitionMutingVideo && userMutedOverride === null) {
       videoMutedBeforeDub = video.muted;
     }
-    const unmutePlayer = !aiDubAudio && !(userMutedOverride ?? videoMutedBeforeDub);
+    const pendingAiDubCheck =
+      cfg.audioMode === "target" &&
+      ttsSettings.dubMode !== "off" &&
+      Boolean(String(ttsSettings.azureKey || "").trim()) &&
+      !caps;
+    const unmutePlayer = !aiDubAudio && !pendingAiDubCheck &&
+      !(userMutedOverride ?? videoMutedBeforeDub);
     const passConfig = {
       videoId: currentVideoId,
       audioLang: aiDubAudio
@@ -2833,7 +2850,9 @@
         if (shouldUseAiDub()) syncDubPlayback(video);
         Promise.resolve(playPromise).then(() => {
           if (requestId === passSettingsRequestId && getVideoElement() === video) {
-            if (!dubMuteActive && !userMuted && video.muted) {
+            if (dubMuteActive) {
+              video.muted = true;
+            } else if (!userMuted && video.muted) {
               video.muted = false;
             }
             if (!video.paused && !startingDubCueKey && !loadedDubCueKey && shouldUseAiDub()) {
@@ -4102,6 +4121,11 @@
       if (!settings.enabled || !loopActive || blocks.length === 0 || manualSeeking) {
         if (!waitingForDubEnd && !waitingForDubBuffer) dubAudio.pause();
         return;
+      }
+
+      if (dubMuteActive && !video.muted) {
+        videoMutedBeforeDub = false;
+        video.muted = true;
       }
 
       ensureDubPrefetchForCurrentBlock();
