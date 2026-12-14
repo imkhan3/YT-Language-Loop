@@ -164,6 +164,10 @@
     nextBtn: null,
     prevCueBtn: null,
     nextCueBtn: null,
+    prevPassBtn: null,
+    nextPassBtn: null,
+    speedDecBtn: null,
+    speedIncBtn: null,
     copyBtn: null,
     loadSrtBtn: null,
     clearSrtBtn: null,
@@ -2312,6 +2316,19 @@
     });
   }
 
+  function computeDubPlaybackRate(audio, video, cue, group, passSpeed) {
+    const block = blocks[currentBlockIdx];
+    const lastInBlock = group && group.cueIndices[group.cueIndices.length - 1] === block.subEndNum - 1;
+    const cueEnd = lastInBlock ? Math.min(group.end, getEffectiveBlockEnd(block, video)) : (group?.end ?? cue.end);
+    const availableVideoSec = Math.max(0, cueEnd - Math.max(cue.start, video.currentTime)) / passSpeed;
+    const remainingAudioSec = Math.max(0, audio.duration - audio.currentTime);
+    if (ttsSettings.overflowBehavior === "speedup" && availableVideoSec > 0 &&
+        remainingAudioSec / passSpeed > availableVideoSec) {
+      return Math.min(remainingAudioSec / availableVideoSec, passSpeed * 1.45, 2.0);
+    }
+    return passSpeed;
+  }
+
   async function startDubCue(cue, key, video) {
     const url = dubAudioUrls.get(key);
     if (!cue || !video || !url || startingDubCueKey === key || loadedDubCueKey === key) return;
@@ -2336,28 +2353,11 @@
       const audio = dubAudio;
       const group = activeDubGroup;
       const passSpeed = computePassSpeed(currentPassIdx);
-      const block = blocks[currentBlockIdx];
-      const lastInBlock = group && group.cueIndices[group.cueIndices.length - 1] === block.subEndNum - 1;
-      const cueEnd = lastInBlock ? Math.min(group.end, getEffectiveBlockEnd(block, video)) : (group?.end ?? cue.end);
-      const availableVideoSec = Math.max(0, cueEnd - Math.max(cue.start, video.currentTime)) / passSpeed;
       if (group && group.cueIndices.length > 1 && activeDubCueIdx !== group.cueIndices[0] &&
           Number.isFinite(audio.duration) && audio.duration > 0) {
         audio.currentTime = phraseAudioOffset(group, activeDubCueIdx, video.currentTime, audio.duration);
       }
-      const remainingAudioSec = Math.max(0, audio.duration - audio.currentTime);
-      let playbackRate = passSpeed;
-      if (
-        ttsSettings.overflowBehavior === "speedup" &&
-        availableVideoSec > 0 &&
-        remainingAudioSec / passSpeed > availableVideoSec
-      ) {
-        playbackRate = Math.min(
-          remainingAudioSec / availableVideoSec,
-          passSpeed * 1.45,
-          2.0
-        );
-      }
-      audio.playbackRate = playbackRate;
+      audio.playbackRate = computeDubPlaybackRate(audio, video, cue, group, passSpeed);
       keepAudioPipelineWarm();
       applyDubAudioVolume(audio, video);
       finishedDubCueKey = "";
@@ -2927,6 +2927,30 @@
     scheduleTranslationBatches();
   }
 
+  function stepPass(delta) {
+    if (blocks.length === 0) return;
+    const totalPasses = settings.numPlaybacks || 1;
+    let nextBlockIdx = currentBlockIdx;
+    let nextPassIdx = currentPassIdx + delta;
+    if (nextPassIdx >= totalPasses) {
+      if (currentBlockIdx < blocks.length - 1) {
+        nextBlockIdx++;
+        nextPassIdx = 0;
+      } else {
+        nextPassIdx = totalPasses - 1;
+      }
+    } else if (nextPassIdx < 0) {
+      if (currentBlockIdx > 0) {
+        nextBlockIdx--;
+        nextPassIdx = totalPasses - 1;
+      } else {
+        nextPassIdx = 0;
+      }
+    }
+    runTransition(nextBlockIdx, nextPassIdx, blocks[nextBlockIdx].start);
+    scheduleTranslationBatches();
+  }
+
   function buildTranscriptPayload() {
     return {
       ok: true,
@@ -3303,6 +3327,31 @@
     });
   }
 
+  function adjustCurrentPassSpeed(delta) {
+    if (!settings.enabled) return;
+    const nextSpeed = Math.round(
+      clampNumber(computePassSpeed(currentPassIdx) + delta, 0.25, 2.0, 1.0) * 100
+    ) / 100;
+    if (!Array.isArray(settings.playbacks)) settings.playbacks = [];
+    if (!settings.playbacks[currentPassIdx]) {
+      settings.playbacks[currentPassIdx] = { audio: "target", subtitles: "target", speed: nextSpeed };
+    } else {
+      settings.playbacks[currentPassIdx].speed = nextSpeed;
+    }
+    if (loopActive) {
+      const video = getVideoElement();
+      if (video) {
+        video.playbackRate = getDesiredVideoPlaybackRate(video.currentTime);
+        const cue = cues[activeDubCueIdx];
+        if (cue && shouldUseAiDub() && loadedDubCueKey && !dubAudio.paused && !dubAudio.ended) {
+          dubAudio.playbackRate = computeDubPlaybackRate(dubAudio, video, cue, activeDubGroup, nextSpeed);
+        }
+      }
+    }
+    updateHud(currentPassResult?.caps, currentPassResult?.audioRes, currentPassResult?.subRes);
+    saveHudSettings();
+  }
+
   function saveMobilePosition(key, value) {
     const rounded = Math.round(value * 10) / 10;
     if (settings[key] === rounded) return;
@@ -3435,6 +3484,32 @@
     nextCueBtn.textContent = "Sub ▶";
     nextCueBtn.title = "Next subtitle";
     nextCueBtn.setAttribute("aria-label", nextCueBtn.title);
+
+    const prevPassBtn = document.createElement("button");
+    prevPassBtn.type = "button";
+    prevPassBtn.textContent = "◀ Pass";
+    prevPassBtn.title = "Previous pass";
+    prevPassBtn.setAttribute("aria-label", prevPassBtn.title);
+
+    const nextPassBtn = document.createElement("button");
+    nextPassBtn.type = "button";
+    nextPassBtn.textContent = "Pass ▶";
+    nextPassBtn.title = "Next pass";
+    nextPassBtn.setAttribute("aria-label", nextPassBtn.title);
+
+    const speedDecBtn = document.createElement("button");
+    speedDecBtn.type = "button";
+    speedDecBtn.className = "ytll-mobile-only";
+    speedDecBtn.textContent = "− Spd";
+    speedDecBtn.title = "Decrease current pass speed";
+    speedDecBtn.setAttribute("aria-label", speedDecBtn.title);
+
+    const speedIncBtn = document.createElement("button");
+    speedIncBtn.type = "button";
+    speedIncBtn.className = "ytll-mobile-only";
+    speedIncBtn.textContent = "Spd +";
+    speedIncBtn.title = "Increase current pass speed";
+    speedIncBtn.setAttribute("aria-label", speedIncBtn.title);
 
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
@@ -3578,6 +3653,30 @@
       stepCue(1);
     });
 
+    prevPassBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      unlockDubAudio();
+      stepPass(-1);
+    });
+
+    nextPassBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      unlockDubAudio();
+      stepPass(1);
+    });
+
+    speedDecBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      unlockDubAudio();
+      adjustCurrentPassSpeed(-0.05);
+    });
+
+    speedIncBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      unlockDubAudio();
+      adjustCurrentPassSpeed(0.05);
+    });
+
     toggleBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       unlockDubAudio();
@@ -3599,6 +3698,10 @@
     actions.appendChild(nextBtn);
     actions.appendChild(prevCueBtn);
     actions.appendChild(nextCueBtn);
+    actions.appendChild(prevPassBtn);
+    actions.appendChild(nextPassBtn);
+    actions.appendChild(speedDecBtn);
+    actions.appendChild(speedIncBtn);
     actions.appendChild(copyBtn);
     actions.appendChild(toggleBtn);
     actions.appendChild(loadSrtBtn);
@@ -3666,6 +3769,10 @@
       nextBtn,
       prevCueBtn,
       nextCueBtn,
+      prevPassBtn,
+      nextPassBtn,
+      speedDecBtn,
+      speedIncBtn,
       copyBtn,
       loadSrtBtn,
       clearSrtBtn,

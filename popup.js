@@ -751,6 +751,14 @@ function ensurePlaybackCacheSize(count) {
   }
 }
 
+function normalizePlaybacks(playbacks, firstSpeed = 1.0, speedIncrement = 0) {
+  return playbacks.map((pb, idx) => ({
+    audio: pb.audio === "source" ? "source" : "target",
+    subtitles: ["target", "source", "both", "off"].includes(pb.subtitles) ? pb.subtitles : "target",
+    speed: normalizeSpeed(pb.speed, firstSpeed + idx * speedIncrement)
+  }));
+}
+
 function renderPlaybacks() {
   ensurePlaybackCacheSize(state.numPlaybacks);
   els.playbackList.textContent = "";
@@ -976,6 +984,24 @@ function bindEvents() {
     state.mobileTabTopPct = typeof saved.mobileTabTopPct === "number" && Number.isFinite(saved.mobileTabTopPct)
       ? clamp(saved.mobileTabTopPct, 12, 88, 50) : 50;
     state.hudMinimized = saved.hudMinimized === true;
+    const count = typeof saved.numPlaybacks === "number"
+      ? clamp(saved.numPlaybacks, 1, 10, 3) : state.numPlaybacks;
+    const playbacks = Array.isArray(saved.playbacks)
+      ? normalizePlaybacks(saved.playbacks,
+        typeof saved.firstSpeed === "number" ? saved.firstSpeed : 1.0,
+        typeof saved.speedIncrement === "number" ? saved.speedIncrement : 0)
+      : null;
+    if (count !== state.numPlaybacks ||
+        (playbacks && JSON.stringify(playbacks) !== JSON.stringify(state.playbacks))) {
+      state.numPlaybacks = count;
+      if (playbacks) {
+        playbacks.forEach((pb, idx) => { playbackCache[idx] = pb; });
+      }
+      ensurePlaybackCacheSize(count);
+      state.playbacks = playbackCache.slice(0, count);
+      els.numPlaybacks.value = count;
+      renderPlaybacks();
+    }
   });
   if (isSidebar) {
     browser.tabs?.onActivated?.addListener(() => {
@@ -1154,11 +1180,7 @@ async function init() {
       };
 
       if (Array.isArray(prev.playbacks) && prev.playbacks.length > 0) {
-        playbackCache = prev.playbacks.map((pb, idx) => ({
-          audio: pb.audio === "source" ? "source" : "target",
-          subtitles: ["target", "source", "both", "off"].includes(pb.subtitles) ? pb.subtitles : "target",
-          speed: normalizeSpeed(pb.speed, oldFirst + idx * oldInc)
-        }));
+        playbackCache = normalizePlaybacks(prev.playbacks, oldFirst, oldInc);
       }
       state.playbacks = playbackCache.slice(0, state.numPlaybacks);
     }

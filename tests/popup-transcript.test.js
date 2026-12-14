@@ -629,6 +629,15 @@ function findByLabel(element, label) {
   return null;
 }
 
+function findById(element, id) {
+  if (element.id === id) return element;
+  for (const child of element.children) {
+    const found = findById(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
 test("swap reverses audio and subtitles for every cached pass and persists them", async () => {
   const h = createHarness({
     settings: { targetLang: "ar", sourceLang: "en", numPlaybacks: 3, playbacks: [
@@ -680,6 +689,34 @@ test("per-playback speed steppers avoid float drift and clamp", async () => {
   assert.equal(h.stored.settings.playbacks[0].speed, 0.25);
   for (let i = 0; i < 40; i++) await findByLabel(list, "Increase Playback 1 speed").dispatch("click");
   assert.equal(h.stored.settings.playbacks[0].speed, 2);
+});
+
+test("external playback changes refresh rows and survive a later settings save", async () => {
+  const h = createHarness({ settings: { numPlaybacks: 2, playbacks: [
+    { audio: "target", subtitles: "target", speed: 1 },
+    { audio: "source", subtitles: "both", speed: 0.75 }
+  ] } }, true);
+  await h.hooks.init();
+  const list = h.element("playback-list");
+  h.changeStoredSettings({ numPlaybacks: 2, playbacks: [
+    { audio: "target", subtitles: "target", speed: 1.15 },
+    { audio: "source", subtitles: "both", speed: 2.5 }
+  ] });
+  assert.equal(findById(list, "speed-0").value, "1.15");
+  assert.equal(findById(list, "speed-1").value, "2.00");
+  h.element("subtitlesPerLoop").value = "4";
+  await h.element("subtitlesPerLoop").dispatch("change");
+  assert.deepEqual(h.stored.settings.playbacks.map(pb => pb.speed), [1.15, 2]);
+
+  h.changeStoredSettings({ numPlaybacks: 1, playbacks: [
+    { audio: "target", subtitles: "target", speed: 0.9 }
+  ] });
+  assert.equal(Number(h.element("numPlaybacks").value), 1);
+  assert.equal(findById(list, "speed-0").value, "0.90");
+  assert.equal(findById(list, "speed-1"), null);
+  h.element("numPlaybacks").value = "2";
+  await h.element("numPlaybacks").dispatch("change");
+  assert.equal(h.stored.settings.playbacks[1].speed, 2);
 });
 
 test("changing languages or resetting refreshes cache status for the current pair", async () => {

@@ -282,8 +282,14 @@ function createHarness(options = {}) {
         },
         setBlock(index) { currentBlockIdx = index; },
         setPass(index) { currentPassIdx = index; },
+        setPlaybacks(playbacks) { settings.playbacks = playbacks; },
         disableLoop() { loopActive = false; },
         setDubEnabled() { ttsSettings.dubMode = "force"; ttsSettings.azureKey = "key"; },
+        setOverflowBehavior(value) { ttsSettings.overflowBehavior = value; },
+        finishDubForBoost() {
+          finishedDubCueKey = activeDubGroup.key;
+          dubAudio.paused = true;
+        },
         prepareDub() {
           settings.enabled = true;
           settings.playbacks[0] = { audio: "target", subtitles: "target", speed: 1 };
@@ -744,8 +750,8 @@ test("mobile Settings button opens settings and reports failures", async () => {
   h.hooks.ensureHudMounted();
   const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
   const actions = root.children.find(child => child.className === "ytll-actions");
-  const button = actions.children.find(child => child.className === "ytll-mobile-only");
-  assert.equal(button.textContent, "Settings");
+  const button = actions.children.find(child => child.textContent === "Settings");
+  assert.equal(button.className, "ytll-mobile-only");
   await button.dispatch("click");
   assert.deepEqual(plain(h.runtimeMessages), [{ type: "YTLL_OPEN_SETTINGS" }]);
   h.setOpenSettings(async () => ({ ok: false, reason: "Cannot open settings tab" }));
@@ -1582,7 +1588,8 @@ test("HUD subtitle controls navigate cues, preserve passes within blocks, and ha
     assert.equal(prev["aria-label"], prev.title);
     assert.equal(next.title, "Next subtitle");
     assert.equal(next["aria-label"], next.title);
-    assert.equal(actions.children.some(child => child.textContent === "◀ Pass" || child.textContent === "Pass ▶"), false);
+    assert.ok(actions.children.some(child => child.textContent === "◀ Pass"));
+    assert.ok(actions.children.some(child => child.textContent === "Pass ▶"));
     let bubbled = 0;
     root.addEventListener("click", () => { bubbled++; });
     const click = async button => {
@@ -1660,7 +1667,8 @@ test("HUD segment controls navigate blocks and reset passes", async () => {
     assert.equal(next["aria-label"], next.title);
     assert.deepEqual(actions.children.slice(0, 4).map(child => child.textContent),
       ["◀ Seg", "Seg ▶", "◀ Sub", "Sub ▶"]);
-    assert.equal(actions.children.some(child => child.textContent === "◀ Pass" || child.textContent === "Pass ▶"), false);
+    assert.ok(actions.children.some(child => child.textContent === "◀ Pass"));
+    assert.ok(actions.children.some(child => child.textContent === "Pass ▶"));
     let bubbled = 0;
     root.addEventListener("click", () => { bubbled++; });
     const click = async button => {
@@ -1685,6 +1693,138 @@ test("HUD segment controls navigate blocks and reset passes", async () => {
     await click(next);
     assert.equal(h.video.currentTime, 5.75);
   }
+});
+
+test("HUD pass controls navigate within and across blocks and clamp at both ends", async () => {
+  for (const mobile of [false, true]) {
+    const h = createHarness({ player: true, mobile });
+    h.hooks.seed("video1", [
+      { start: 1, end: 2, sourceText: "one", targetText: "one" },
+      { start: 6, end: 7, sourceText: "two", targetText: "two" }
+    ], 1);
+    h.hooks.ensureHudMounted();
+    const root = (mobile ? h.documentElement : h.player).children
+      .find(child => child.id === "yt-lang-loop-hud");
+    const actions = root.children.find(child => child.className === "ytll-actions");
+    assert.deepEqual(actions.children.slice(0, 8).map(child => child.textContent),
+      ["◀ Seg", "Seg ▶", "◀ Sub", "Sub ▶", "◀ Pass", "Pass ▶", "− Spd", "Spd +"]);
+    const prev = actions.children[4];
+    const next = actions.children[5];
+    for (const [button, label] of [[prev, "Previous pass"], [next, "Next pass"]]) {
+      assert.equal(button.title, label);
+      assert.equal(button["aria-label"], label);
+      assert.notEqual(button.className, "ytll-mobile-only");
+    }
+    let bubbled = 0;
+    root.addEventListener("click", () => { bubbled++; });
+    const click = async (button, block, pass, time) => {
+      button.dispatchBubbling("click");
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(plain(h.hooks.navigationState()), { block, pass });
+      assert.equal(h.video.currentTime, time);
+    };
+    await click(prev, 0, 0, 0.75);
+    await click(next, 0, 1, 0.75);
+    await click(prev, 0, 0, 0.75);
+    await click(next, 0, 1, 0.75);
+    await click(next, 0, 2, 0.75);
+    await click(next, 1, 0, 5.75);
+    await click(prev, 0, 2, 0.75);
+    await click(next, 1, 0, 5.75);
+    await click(next, 1, 1, 5.75);
+    await click(next, 1, 2, 5.75);
+    await click(next, 1, 2, 5.75);
+    assert.equal(bubbled, 0);
+    h.hooks.seed("video1", []);
+    await click(next, 0, 0, 5.75);
+    await click(prev, 0, 0, 5.75);
+  }
+});
+
+test("mobile speed controls adjust only the current pass, persist, and avoid reapplying it", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 1, end: 3, sourceText: "one", targetText: "one" }]);
+  h.hooks.ensureHudMounted();
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const actions = root.children.find(child => child.className === "ytll-actions");
+  const dec = actions.children.find(child => child.textContent === "− Spd");
+  const inc = actions.children.find(child => child.textContent === "Spd +");
+  for (const [button, label] of [[dec, "Decrease current pass speed"], [inc, "Increase current pass speed"]]) {
+    assert.equal(button.className, "ytll-mobile-only");
+    assert.equal(button.title, label);
+    assert.equal(button["aria-label"], label);
+  }
+  let bubbled = 0;
+  root.addEventListener("click", () => { bubbled++; });
+  inc.dispatchBubbling("click");
+  assert.equal(h.storageWrites.length, 0);
+  h.hooks.setEnabled(true);
+  h.hooks.setPass(1);
+  h.hooks.setPlaybacks([{ audio: "source", subtitles: "off", speed: 0.9 },
+    { audio: "target", subtitles: "target", speed: 0.75 }]);
+  inc.dispatchBubbling("click");
+  assert.equal(h.storageWrites.at(-1).settings.playbacks[1].speed, 0.8);
+  assert.equal(h.storageWrites.at(-1).settings.playbacks[0].speed, 0.9);
+  assert.equal(h.video.playbackRate, 0.8);
+  assert.match(h.hooks.statusText(), /Pass 2\/3.*0\.80x/);
+  dec.dispatchBubbling("click");
+  assert.equal(h.storageWrites.at(-1).settings.playbacks[1].speed, 0.75);
+  for (let i = 0; i < 12; i++) dec.dispatchBubbling("click");
+  assert.equal(h.video.playbackRate, 0.25);
+  for (let i = 0; i < 40; i++) inc.dispatchBubbling("click");
+  assert.equal(h.video.playbackRate, 2);
+  const saved = h.storageWrites.at(-1).settings;
+  h.changeSettings(saved);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.video.playbackRate, 2);
+  assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, 0);
+  assert.equal(bubbled, 0);
+
+  h.hooks.setPlaybacks([]);
+  h.hooks.setPass(0);
+  inc.dispatchBubbling("click");
+  assert.deepEqual(h.storageWrites.at(-1).settings.playbacks[0],
+    { audio: "target", subtitles: "target", speed: 1.05 });
+  h.hooks.disableLoop();
+  h.video.playbackRate = 1;
+  inc.dispatchBubbling("click");
+  assert.equal(h.video.playbackRate, 1);
+  assert.equal(h.storageWrites.at(-1).settings.playbacks[0].speed, 1.1);
+});
+
+test("mobile speed changes recalculate a playing dub without interrupting it", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "one", targetText: "one" }]);
+  h.hooks.prepareDub();
+  h.hooks.setOverflowBehavior("speedup");
+  h.hooks.addDubAudio(0);
+  h.video.paused = false;
+  h.video.currentTime = 1;
+  h.audios[0].duration = 4;
+  h.hooks.syncDubPlayback(h.video);
+  await new Promise(resolve => setImmediate(resolve));
+  const audio = h.audios[0];
+  assert.equal(audio.paused, false);
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const actions = root.children.find(child => child.className === "ytll-actions");
+  const inc = actions.children.find(child => child.textContent === "Spd +");
+  inc.dispatchBubbling("click");
+  assert.equal(h.video.playbackRate, 1.05);
+  assert.equal(audio.playbackRate, 1.05 * 1.45);
+  const src = audio.src;
+  h.changeSettings(h.storageWrites.at(-1).settings);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(audio.paused, false);
+  assert.equal(audio.src, src);
+  assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, 0);
+
+  h.hooks.setOverflowBehavior("wait");
+  inc.dispatchBubbling("click");
+  assert.equal(audio.playbackRate, 1.1);
+  h.hooks.finishDubForBoost();
+  inc.dispatchBubbling("click");
+  assert.equal(h.video.playbackRate, 2.5);
+  assert.equal(h.storageWrites.at(-1).settings.playbacks[0].speed, 1.15);
 });
 
 test("publishes loaded SRT cues and generated translations", async () => {
