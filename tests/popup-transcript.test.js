@@ -509,6 +509,23 @@ test("switching target languages restores saved preset and custom voices", async
   assert.equal(h.stored.ttsSettings.voicesByLang.en, "en-GB-CustomNeural");
 });
 
+test("translation level defaults to natural, persists simple, and restores on init", async () => {
+  const h = createHarness({}, true);
+  await h.hooks.init();
+  assert.equal(h.element("translationLevel").value, "natural");
+  h.element("translationLevel").value = "simple";
+  await h.element("translationLevel").dispatch("change");
+  assert.equal(h.stored.ttsSettings.translationLevel, "simple");
+
+  const restored = createHarness({ ttsSettings: h.stored.ttsSettings }, true);
+  await restored.hooks.init();
+  assert.equal(restored.element("translationLevel").value, "simple");
+
+  const invalid = createHarness({ ttsSettings: { translationLevel: "expert" } }, true);
+  await invalid.hooks.init();
+  assert.equal(invalid.element("translationLevel").value, "natural");
+});
+
 test("initialization loads voice maps and seeds legacy voices for the stored target", async () => {
   const legacy = createHarness({
     settings: { targetLang: "en" },

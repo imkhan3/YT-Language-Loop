@@ -69,6 +69,7 @@ class PlayerElement {
 function createHarness(options = {}) {
   const updates = [];
   const cacheWrites = [];
+  const cacheRequests = [];
   const pageRequests = [];
   const runtimeMessages = [];
   const storageWrites = [];
@@ -194,6 +195,9 @@ function createHarness(options = {}) {
         if (message.type === "YTLL_TRANSCRIPT_UPDATED") updates.push(message);
         if (message.type === "YTLL_TRANSLATE_BATCH") return translate(message);
         if (message.type === "YTLL_VIDEO_CACHE_PUT") cacheWrites.push(message);
+        if (message.type === "YTLL_VIDEO_CACHE_GET" || message.type === "YTLL_VIDEO_CACHE_DELETE") {
+          cacheRequests.push(message);
+        }
         if (message.type === "YTLL_VIDEO_CACHE_GET" && cachedVideo) return cachedVideo;
         return { ok: true };
       }
@@ -357,6 +361,7 @@ function createHarness(options = {}) {
     message: message => messageListener(message),
     updates,
     cacheWrites,
+    cacheRequests,
     pageRequests,
     runtimeMessages,
     storageWrites,
@@ -2085,6 +2090,50 @@ test("publishes loaded SRT cues and generated translations", async () => {
   await h.hooks.reloadGeneratedCaptions("video1", { sourceLang: "en", targetLang: "ar" }, 0);
   assert.equal(h.updates.at(-1).cues[1].targetText, "translated");
   assert.equal(h.cacheWrites.at(-1).cues[1].targetText, "translated");
+});
+
+test("video cache messages carry the translation level and changing it reloads non-SRT cues", async () => {
+  const h = createHarness();
+  h.setStored({ ttsSettings: { translationLevel: "simple" } });
+  await h.hooks.loadSettings();
+  h.setCachedVideo({ ok: true, found: true, cues: structuredClone(sampleCues) });
+  await h.hooks.initForCurrentVideo();
+  assert.equal(h.cacheRequests.at(-1).type, "YTLL_VIDEO_CACHE_GET");
+  assert.equal(h.cacheRequests.at(-1).translationLevel, "simple");
+  await h.message({ type: "YTLL_GET_VIDEO_STATUS" });
+  assert.equal(h.cacheRequests.at(-1).translationLevel, "simple");
+
+  h.hooks.seed("video1", structuredClone(sampleCues));
+  h.hooks.allowCache();
+  h.setPageResult({
+    ok: true,
+    srt: "1\n00:00:02,000 --> 00:00:04,000\nsecond\n\n" +
+      "2\n00:00:02,000 --> 00:00:04,000\ntranslated\n"
+  });
+  await h.hooks.reloadGeneratedCaptions("video1", { sourceLang: "en", targetLang: "ar" }, 0);
+  assert.equal(h.cacheWrites.at(-1).translationLevel, "simple");
+
+  const reloaded = [{ start: 0, end: 2, sourceText: "first", targetText: "simple one" }];
+  h.hooks.seed("video1", structuredClone(sampleCues));
+  h.hooks.setEnabled(true);
+  h.setCachedVideo({ ok: true, found: true, cues: structuredClone(reloaded) });
+  h.changeTts({ translationLevel: "natural" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.cacheRequests.at(-1).type, "YTLL_VIDEO_CACHE_GET");
+  assert.equal(h.cacheRequests.at(-1).translationLevel, "natural");
+  assert.equal(h.hooks.currentCues()[0].targetText, "simple one");
+});
+
+test("changing the translation level leaves manual SRT cues untouched", async () => {
+  const h = createHarness();
+  h.hooks.seed("video1", []);
+  h.hooks.loadManualSrt("raw", structuredClone(sampleCues));
+  h.hooks.setEnabled(true);
+  const before = h.cacheRequests.length;
+  h.changeTts({ translationLevel: "simple" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.cacheRequests.length, before);
+  assert.deepEqual(plain(h.hooks.currentCues()), sampleCues);
 });
 
 test("publishes cue resets on reload and preserves cues when cache is cleared", async () => {

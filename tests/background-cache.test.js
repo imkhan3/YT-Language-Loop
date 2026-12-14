@@ -146,6 +146,58 @@ test("Groq works without Gemini and its test message uses the configured model",
   assert.match(requests[1].body.messages[0].content, /Modern Standard Arabic/);
 });
 
+test("simple translation level changes Gemini and Groq prompts and keeps caches separate", async () => {
+  const prompts = [];
+  const settings = { geminiApiKey: "", groqApiKey: "groq-key", translationLevel: "simple" };
+  const h = createHarness(async (_url, options) => {
+    const prompt = JSON.parse(options.body).messages[0].content;
+    prompts.push(prompt);
+    return groqResponse(prompt.includes("JSON array")
+      ? '[{"id":0,"translation":"b-1"},{"id":1,"translation":"b-2"}]'
+      : `single-${prompts.length}`);
+  }, "test-model", settings);
+  const simpleArabic = /simple, high-frequency everyday Modern Standard Arabic words.*A2-B1 language learner/;
+
+  const first = await h.message({ type: "YTLL_TRANSLATE", text: "hello" });
+  assert.match(prompts[0], simpleArabic);
+  settings.translationLevel = "natural";
+  const second = await h.message({ type: "YTLL_TRANSLATE", text: "hello" });
+  assert.equal(second.cached, false);
+  assert.notEqual(second.translatedText, first.translatedText);
+  assert.match(prompts[1], /Use natural Modern Standard Arabic where appropriate\./);
+  assert.doesNotMatch(prompts[1], /A2-B1/);
+  assert.equal((await h.message({ type: "YTLL_TRANSLATE", text: "hello" })).translatedText, second.translatedText);
+  settings.translationLevel = "simple";
+  assert.equal((await h.message({ type: "YTLL_TRANSLATE", text: "hello" })).translatedText, first.translatedText);
+
+  const items = [{ index: 0, text: "one" }, { index: 1, text: "two" }];
+  await h.message({ type: "YTLL_TRANSLATE_BATCH", items });
+  assert.match(prompts.at(-1), simpleArabic);
+  settings.translationLevel = "natural";
+  const naturalBatch = await h.message({ type: "YTLL_TRANSLATE_BATCH", items });
+  assert.equal(naturalBatch.cachedCount, 0);
+  assert.doesNotMatch(prompts.at(-1), /A2-B1/);
+
+  const key = await h.hooks.createTranslationCacheKey("hello", "en", "ar", []);
+  assert.equal(key, await h.hooks.createTranslationCacheKey("hello", "en", "ar", [], "natural"));
+  assert.notEqual(key, await h.hooks.createTranslationCacheKey("hello", "en", "ar", [], "simple"));
+});
+
+test("simple Gemini prompts use the non-Arabic learner instruction", async () => {
+  const prompts = [];
+  const h = createHarness((_url, options) => {
+    const body = JSON.parse(options.body);
+    prompts.push(body.contents[0].parts[0].text);
+    return Promise.resolve(geminiResponse(body.generationConfig.responseMimeType
+      ? '[{"id":0,"translation":"translated"}]' : "translated"));
+  });
+  await h.hooks.requestGeminiTranslation("text", "source", "fr", "key", "model", [], "simple");
+  await h.hooks.requestGeminiBatchTranslation([{ text: "text" }], "source", "fr", "key", "model", "simple");
+  for (const prompt of prompts) {
+    assert.ok(prompt.includes("Use simple, high-frequency everyday fr vocabulary and short, direct sentences suitable for an A2-B1 language learner while preserving the full meaning."));
+  }
+});
+
 for (const failure of ["timeout", "429", "503", "network"]) {
   test(`Gemini ${failure} falls back to Groq`, async () => {
     const requests = [];

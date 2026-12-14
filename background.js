@@ -131,19 +131,21 @@ function cachedModelInfo(records, configuredModel) {
   return { usedModel, fallbackFrom: configuredModel && usedModel && usedModel !== configuredModel ? configuredModel : null };
 }
 
-async function createTranslationCacheKey(text, sourceLang, targetLang, contextSentences = []) {
+async function createTranslationCacheKey(text, sourceLang, targetLang, contextSentences = [], translationLevel = "natural") {
   const normalized = normalizeText(text);
   const context = Array.isArray(contextSentences)
     ? contextSentences.map(item => normalizeText(String(item))).join("||")
     : "";
-  const identity = `${sourceLang.trim().toLowerCase()}::${targetLang.trim().toLowerCase()}::${context}::${normalized}`;
+  const levelPart = translationLevel === "simple" ? "simple::" : "";
+  const identity = `${sourceLang.trim().toLowerCase()}::${targetLang.trim().toLowerCase()}::${levelPart}${context}::${normalized}`;
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity));
   const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
   return `gemini::${hash}`;
 }
 
-function makeVideoCacheKey(videoId, sourceLang, targetLang) {
-  return `${String(videoId || "").trim()}::${String(sourceLang || "").trim().toLowerCase()}::${String(targetLang || "").trim().toLowerCase()}`;
+function makeVideoCacheKey(videoId, sourceLang, targetLang, translationLevel = "natural") {
+  const base = `${String(videoId || "").trim()}::${String(sourceLang || "").trim().toLowerCase()}::${String(targetLang || "").trim().toLowerCase()}`;
+  return translationLevel === "simple" ? `${base}::simple` : base;
 }
 
 async function getTranslationSettings() {
@@ -157,7 +159,8 @@ async function getTranslationSettings() {
     groqApiKey: typeof settings.groqApiKey === "string" ? settings.groqApiKey : "",
     groqModel: typeof settings.groqModel === "string" && settings.groqModel.trim()
       ? settings.groqModel.trim()
-      : "qwen3.8-27b"
+      : "qwen3.8-27b",
+    translationLevel: settings.translationLevel === "simple" ? "simple" : "natural"
   };
 }
 
@@ -179,15 +182,21 @@ function extractGeminiText(data) {
   throw new Error("Gemini returned no translated text.");
 }
 
-function getTranslationStyleInstruction(targetLang) {
+function getTranslationStyleInstruction(targetLang, translationLevel = "natural") {
   const language = targetLang.trim();
   const normalized = language.toLowerCase();
-  return normalized === "ar" || normalized.startsWith("ar-")
+  const arabic = normalized === "ar" || normalized.startsWith("ar-");
+  if (translationLevel === "simple") {
+    return arabic
+      ? "Use simple, high-frequency everyday Modern Standard Arabic words and short, direct sentences suitable for an A2-B1 language learner. Avoid rare, overly formal, or literary vocabulary while preserving the full meaning."
+      : `Use simple, high-frequency everyday ${language} vocabulary and short, direct sentences suitable for an A2-B1 language learner while preserving the full meaning.`;
+  }
+  return arabic
     ? "Use natural Modern Standard Arabic where appropriate."
     : `Use natural, idiomatic ${language} suitable for spoken subtitles.`;
 }
 
-function makeTranslationPrompt(text, sourceLang, targetLang, contextSentences = []) {
+function makeTranslationPrompt(text, sourceLang, targetLang, contextSentences = [], translationLevel = "natural") {
   if (typeof text !== "string" || !text.trim()) {
     throw new Error("Translation text must not be empty.");
   }
@@ -202,14 +211,14 @@ function makeTranslationPrompt(text, sourceLang, targetLang, contextSentences = 
   return (
     `Translate the following text from ${sourceLang.trim()} to ${targetLang.trim()}.\n` +
     contextBlock +
-    `${getTranslationStyleInstruction(targetLang)} Return only the translation, with no notes or quotations.\n\n` +
+    `${getTranslationStyleInstruction(targetLang, translationLevel)} Return only the translation, with no notes or quotations.\n\n` +
     text.trim()
   );
 }
 
-async function requestGeminiTranslation(text, sourceLang, targetLang, apiKey, model, contextSentences = []) {
+async function requestGeminiTranslation(text, sourceLang, targetLang, apiKey, model, contextSentences = [], translationLevel = "natural") {
   validateGeminiSettings(apiKey, model);
-  const prompt = makeTranslationPrompt(text, sourceLang, targetLang, contextSentences);
+  const prompt = makeTranslationPrompt(text, sourceLang, targetLang, contextSentences, translationLevel);
   const modelName = encodeURIComponent(model.trim());
   const response = await fetchGemini(
     `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
@@ -256,7 +265,7 @@ function parseBatchTranslationJson(rawText) {
   return byId;
 }
 
-function makeBatchTranslationPrompt(items, sourceLang, targetLang) {
+function makeBatchTranslationPrompt(items, sourceLang, targetLang, translationLevel = "natural") {
   const firstContext = Array.isArray(items[0]?.prevContext) && items[0].prevContext.length > 0
     ? `\nPreceding context (do not translate these, use only for continuity):\n${items[0].prevContext.join("\n")}\n`
     : "";
@@ -272,7 +281,7 @@ function makeBatchTranslationPrompt(items, sourceLang, targetLang) {
   return (
     `Translate each subtitle cue in the JSON array from ${sourceLang.trim()} to ${targetLang.trim()}.\n` +
     firstContext +
-    `${getTranslationStyleInstruction(targetLang)} Keep each translation aligned 1-to-1 with its id.\n` +
+    `${getTranslationStyleInstruction(targetLang, translationLevel)} Keep each translation aligned 1-to-1 with its id.\n` +
     (payloadItems.some(item => "targetSec" in item || item.continues)
       ? "Keep each translation concise and roughly match its targetSec spoken duration when provided. When continues is true, the cue continues mid-sentence into the next id—keep the phrasing connected and do not end it with a period.\n"
       : "") +
@@ -281,10 +290,10 @@ function makeBatchTranslationPrompt(items, sourceLang, targetLang) {
   );
 }
 
-async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiKey, model) {
+async function requestGeminiBatchTranslation(items, sourceLang, targetLang, apiKey, model, translationLevel = "natural") {
   validateGeminiSettings(apiKey, model);
   if (!Array.isArray(items) || items.length === 0) return new Map();
-  const prompt = makeBatchTranslationPrompt(items, sourceLang, targetLang);
+  const prompt = makeBatchTranslationPrompt(items, sourceLang, targetLang, translationLevel);
 
   const modelName = encodeURIComponent(model.trim());
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
@@ -354,13 +363,13 @@ async function requestGroq(prompt, apiKey, model) {
   }
 }
 
-async function requestGroqTranslation(text, sourceLang, targetLang, apiKey, model, contextSentences = []) {
-  return requestGroq(makeTranslationPrompt(text, sourceLang, targetLang, contextSentences), apiKey, model);
+async function requestGroqTranslation(text, sourceLang, targetLang, apiKey, model, contextSentences = [], translationLevel = "natural") {
+  return requestGroq(makeTranslationPrompt(text, sourceLang, targetLang, contextSentences, translationLevel), apiKey, model);
 }
 
-async function requestGroqBatchTranslation(items, sourceLang, targetLang, apiKey, model) {
+async function requestGroqBatchTranslation(items, sourceLang, targetLang, apiKey, model, translationLevel = "natural") {
   if (!Array.isArray(items) || items.length === 0) return new Map();
-  const text = await requestGroq(makeBatchTranslationPrompt(items, sourceLang, targetLang), apiKey, model);
+  const text = await requestGroq(makeBatchTranslationPrompt(items, sourceLang, targetLang, translationLevel), apiKey, model);
   return parseBatchTranslationJson(text);
 }
 
@@ -382,7 +391,7 @@ async function executeTranslation(settings, runGemini, runGroq) {
 async function translateCached(text, sourceLang, targetLang, forceRefresh, contextSentences = []) {
   const settings = await getTranslationSettings();
   const model = settings.geminiApiKey.trim() ? settings.geminiModel : null;
-  const key = await createTranslationCacheKey(text, sourceLang, targetLang, contextSentences);
+  const key = await createTranslationCacheKey(text, sourceLang, targetLang, contextSentences, settings.translationLevel);
 
   if (!forceRefresh) {
     const cached = await YTLLTranslationCache.get(key);
@@ -400,10 +409,10 @@ async function translateCached(text, sourceLang, targetLang, forceRefresh, conte
     const result = await executeTranslation(
       settings,
       selectedModel => requestGeminiTranslation(
-        text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, contextSentences
+        text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, contextSentences, settings.translationLevel
       ),
       selectedModel => requestGroqTranslation(
-        text, sourceLang, targetLang, settings.groqApiKey, selectedModel, contextSentences
+        text, sourceLang, targetLang, settings.groqApiKey, selectedModel, contextSentences, settings.translationLevel
       )
     );
     await YTLLTranslationCache.put({ key, translatedText: result.value, usedModel: result.usedModel, createdAt: Date.now() });
@@ -441,7 +450,7 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
   }
   const candidates = await Promise.all(validItems.map(async item => ({
     ...item,
-    key: await createTranslationCacheKey(item.text, sourceLang, targetLang, item.prevContext)
+    key: await createTranslationCacheKey(item.text, sourceLang, targetLang, item.prevContext, settings.translationLevel)
   })));
   const cachedRecords = forceRefresh ? [] : await YTLLTranslationCache.getBatch(candidates.map(item => item.key));
   for (let i = 0; i < candidates.length; i++) {
@@ -472,7 +481,7 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
   const batchJob = (async () => {
     const singleRequest = async (item, preferred) => {
       const requestGroq = selectedModel => requestGroqTranslation(
-        item.text, sourceLang, targetLang, settings.groqApiKey, selectedModel, item.prevContext
+        item.text, sourceLang, targetLang, settings.groqApiKey, selectedModel, item.prevContext, settings.translationLevel
       );
       if (preferred?.usedModel.startsWith("groq/")) {
         return { value: await requestGroq(settings.groqModel), usedModel: preferred.usedModel, fallbackFrom: preferred.fallbackFrom };
@@ -481,7 +490,7 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
         ? { ...settings, geminiModel: preferred.usedModel }
         : settings;
       const result = await executeTranslation(selectedSettings,
-        selectedModel => requestGeminiTranslation(item.text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, item.prevContext),
+        selectedModel => requestGeminiTranslation(item.text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, item.prevContext, settings.translationLevel),
         requestGroq
       );
       if (result.usedModel !== settings.geminiModel && settings.geminiApiKey.trim()) {
@@ -495,8 +504,8 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
     const result = single
       ? await singleRequest(uncached[0])
       : await executeTranslation(settings,
-        selectedModel => requestGeminiBatchTranslation(uncached, sourceLang, targetLang, settings.geminiApiKey, selectedModel),
-        selectedModel => requestGroqBatchTranslation(uncached, sourceLang, targetLang, settings.groqApiKey, selectedModel)
+        selectedModel => requestGeminiBatchTranslation(uncached, sourceLang, targetLang, settings.geminiApiKey, selectedModel, settings.translationLevel),
+        selectedModel => requestGroqBatchTranslation(uncached, sourceLang, targetLang, settings.groqApiKey, selectedModel, settings.translationLevel)
       );
     const byId = single ? new Map([[0, result.value]]) : result.value;
     const values = uncached.map((_, index) => byId.get(index));
@@ -1006,7 +1015,7 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
       return { ok: true };
     }
     if (message.type === "YTLL_VIDEO_CACHE_GET") {
-      const key = makeVideoCacheKey(message.videoId, message.sourceLang, message.targetLang);
+      const key = makeVideoCacheKey(message.videoId, message.sourceLang, message.targetLang, message.translationLevel);
       const record = await YTLLVideoCache.get(key);
       if (!record) return { ok: true, found: false };
       return {
@@ -1021,7 +1030,7 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
       if (!message.videoId || !Array.isArray(message.cues) || message.cues.length === 0) {
         return { ok: false, reason: "Invalid video cache payload." };
       }
-      const key = makeVideoCacheKey(message.videoId, message.sourceLang, message.targetLang);
+      const key = makeVideoCacheKey(message.videoId, message.sourceLang, message.targetLang, message.translationLevel);
       const savedAt = await YTLLVideoCache.put({
         key,
         videoId: message.videoId,
@@ -1033,7 +1042,7 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
       return { ok: true, savedAt };
     }
     if (message.type === "YTLL_VIDEO_CACHE_DELETE") {
-      const key = makeVideoCacheKey(message.videoId, message.sourceLang, message.targetLang);
+      const key = makeVideoCacheKey(message.videoId, message.sourceLang, message.targetLang, message.translationLevel);
       await YTLLVideoCache.delete(key);
       return { ok: true };
     }

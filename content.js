@@ -24,6 +24,7 @@
 
   const DEFAULT_TTS_SETTINGS = {
     dubMode: "auto",
+    translationLevel: "natural",
     geminiApiKey: "",
     geminiModel: "gemini-3.1-flash-lite",
     groqApiKey: "",
@@ -1484,6 +1485,7 @@
         videoId,
         sourceLang,
         targetLang,
+        translationLevel: ttsSettings.translationLevel,
         cues: snapshot,
         metadata
       });
@@ -4458,7 +4460,8 @@
         type: "YTLL_VIDEO_CACHE_GET",
         videoId,
         sourceLang: settings.sourceLang,
-        targetLang: settings.targetLang
+        targetLang: settings.targetLang,
+        translationLevel: ttsSettings.translationLevel
       });
       if (loadRequest !== captionGenerationRequest || getVideoIdFromUrl() !== videoId) return;
       if (cached?.ok && cached.found && isStoredSrt(cached.cues)) {
@@ -4505,6 +4508,7 @@
       dubMode: ["auto", "force", "off"].includes(stored.dubMode)
         ? stored.dubMode
         : DEFAULT_TTS_SETTINGS.dubMode,
+      translationLevel: stored.translationLevel === "simple" ? "simple" : "natural",
       geminiApiKey,
       geminiModel: typeof stored.geminiModel === "string" && stored.geminiModel.trim()
         ? stored.geminiModel.trim()
@@ -4569,7 +4573,8 @@
         type: "YTLL_VIDEO_CACHE_DELETE",
         videoId,
         sourceLang: settings.sourceLang,
-        targetLang: settings.targetLang
+        targetLang: settings.targetLang,
+        translationLevel: ttsSettings.translationLevel
       });
       if (!deleted?.ok) throw new Error(deleted?.reason || "Could not delete the saved video cache.");
       videoCacheSuppressed = false;
@@ -4590,7 +4595,8 @@
       type: "YTLL_VIDEO_CACHE_DELETE",
       videoId,
       sourceLang: settings.sourceLang,
-      targetLang: settings.targetLang
+      targetLang: settings.targetLang,
+      translationLevel: ttsSettings.translationLevel
     });
     if (!deleted?.ok) throw new Error(deleted?.reason || "Could not delete the saved video cache.");
     videoCacheSuppressed = false;
@@ -4676,7 +4682,8 @@
           type: "YTLL_VIDEO_CACHE_DELETE",
           videoId: currentVideoId,
           sourceLang: settings.sourceLang,
-          targetLang: settings.targetLang
+          targetLang: settings.targetLang,
+          translationLevel: ttsSettings.translationLevel
         });
         if (!deleted?.ok) throw new Error(deleted?.reason || "Could not delete the active video cache.");
       }
@@ -4724,7 +4731,8 @@
       type: "YTLL_VIDEO_CACHE_GET",
       videoId,
       sourceLang,
-      targetLang
+      targetLang,
+      translationLevel: ttsSettings.translationLevel
     });
     if (!cache?.ok) return { ok: false, reason: cache?.reason || "Could not read video cache status." };
 
@@ -4762,6 +4770,7 @@
 
     let geminiSettingsChanged = false;
     let dubModeChanged = false;
+    let translationLevelChanged = false;
     if (changes.ttsSettings) {
       const previousTts = ttsSettings;
       const newTtsSettings = normalizeTtsSettings(changes.ttsSettings.newValue);
@@ -4775,6 +4784,7 @@
         previousTts.azureKey === newTtsSettings.azureKey &&
         previousTts.azureRegion === newTtsSettings.azureRegion &&
         previousTts.dubMode === newTtsSettings.dubMode &&
+        previousTts.translationLevel === newTtsSettings.translationLevel &&
         previousTts.geminiApiKey === newTtsSettings.geminiApiKey &&
         previousTts.geminiModel === newTtsSettings.geminiModel &&
         previousTts.groqApiKey === newTtsSettings.groqApiKey &&
@@ -4800,11 +4810,12 @@
       const rotationChanged = previousTts.autoRotateVoice !== ttsSettings.autoRotateVoice;
       if (rotationChanged) activeVideoDubVoice = "";
       dubModeChanged = previousTts.dubMode !== ttsSettings.dubMode;
+      translationLevelChanged = previousTts.translationLevel !== ttsSettings.translationLevel;
       geminiSettingsChanged = ttsSettings.geminiApiKey !== previousGeminiKey ||
         ttsSettings.geminiModel !== previousGeminiModel ||
         ttsSettings.groqApiKey !== previousTts.groqApiKey ||
         ttsSettings.groqModel !== previousTts.groqModel;
-      if (geminiSettingsChanged) {
+      if (geminiSettingsChanged || translationLevelChanged) {
         resetTranslationState();
         if (!hasLlmTranslationKey()) generatedCueAttemptVideoId = "";
         notifyTranscriptUpdated();
@@ -4812,7 +4823,12 @@
       lastMissingKeyNotice = "";
       const groupingChanged = previousTts.phraseGrouping !== ttsSettings.phraseGrouping;
       stopDubPlayback(groupingChanged || rotationChanged);
-      if (rotationChanged || previousVoice !== getActiveAzureVoice() || groupingChanged) clearDubAudioUrls();
+      if (rotationChanged || translationLevelChanged || previousVoice !== getActiveAzureVoice() || groupingChanged) clearDubAudioUrls();
+      if (translationLevelChanged && !usingSrt && settings.enabled && currentVideoId) {
+        cues = [];
+        blocks = [];
+        initForCurrentVideo({ skipLanguageLoad: true });
+      }
       if (dubFeedbackIsError && (previousVoice !== getActiveAzureVoice() ||
           previousTts.azureKey !== ttsSettings.azureKey || previousTts.azureRegion !== ttsSettings.azureRegion ||
           previousTts.dubMode !== ttsSettings.dubMode)) {

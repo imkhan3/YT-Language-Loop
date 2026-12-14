@@ -32,6 +32,7 @@ const DEFAULT_SETTINGS = {
 
 const DEFAULT_TTS_SETTINGS = {
   dubMode: "auto",
+  translationLevel: "natural",
   geminiApiKey: "",
   geminiModel: "gemini-3.1-flash-lite",
   groqApiKey: "",
@@ -96,6 +97,7 @@ const els = {
   transcriptFeedback: document.getElementById("transcriptFeedback"),
   transcriptList: document.getElementById("transcriptList"),
   dubMode: document.getElementById("dubMode"),
+  translationLevel: document.getElementById("translationLevel"),
   geminiApiKey: document.getElementById("geminiApiKey"),
   geminiModel: document.getElementById("geminiModel"),
   testGeminiBtn: document.getElementById("testGeminiBtn"),
@@ -234,6 +236,7 @@ function updateTtsSettingsFromForm() {
   const azureVoice = selectedAzureVoice() || defaultVoiceForLang(state.targetLang);
   ttsSettings = {
     dubMode: els.dubMode.value,
+    translationLevel: els.translationLevel.value === "simple" ? "simple" : "natural",
     geminiApiKey: els.geminiApiKey.value,
     geminiModel: els.geminiModel.value.trim() || DEFAULT_TTS_SETTINGS.geminiModel,
     groqApiKey: els.groqApiKey.value,
@@ -264,6 +267,7 @@ async function saveTtsSettings(showSaved = true) {
 
 function syncTtsFormFromSettings() {
   els.dubMode.value = ttsSettings.dubMode;
+  els.translationLevel.value = ttsSettings.translationLevel === "simple" ? "simple" : "natural";
   els.geminiApiKey.value = ttsSettings.geminiApiKey;
   els.geminiModel.value = ttsSettings.geminiModel;
   els.groqApiKey.value = ttsSettings.groqApiKey;
@@ -1139,6 +1143,7 @@ function bindEvents() {
   els.reloadCaptionsBtn.addEventListener("click", reloadCaptions);
 
   els.dubMode.addEventListener("change", () => saveTtsSettings());
+  els.translationLevel.addEventListener("change", () => saveTtsSettings());
   els.geminiApiKey.addEventListener("change", () => saveTtsSettings());
   els.geminiModel.addEventListener("change", () => saveTtsSettings());
   els.groqApiKey.addEventListener("change", () => saveTtsSettings());
@@ -1218,6 +1223,9 @@ async function init() {
       }
       ttsSettings = {
         dubMode: ["auto", "off", "force"].includes(prevTts.dubMode) ? prevTts.dubMode : DEFAULT_TTS_SETTINGS.dubMode,
+        translationLevel: ["natural", "simple"].includes(prevTts.translationLevel)
+          ? prevTts.translationLevel
+          : DEFAULT_TTS_SETTINGS.translationLevel,
         geminiApiKey: typeof prevTts.geminiApiKey === "string" ? prevTts.geminiApiKey : DEFAULT_TTS_SETTINGS.geminiApiKey,
         geminiModel: typeof prevTts.geminiModel === "string" && prevTts.geminiModel.trim()
           ? prevTts.geminiModel.trim()
