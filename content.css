@@ -162,20 +162,6 @@
   white-space: nowrap;
 }
 
-.ytll-actions button.ytll-toggle {
-  background: #0060df;
-  border-color: #2b7fff;
-}
-
-.ytll-actions button.ytll-toggle:hover {
-  background: #0550b8;
-}
-
-.ytll-actions button.ytll-toggle.ytll-paused {
-  background: #5f6775;
-  border-color: #7c8594;
-}
-
 #yt-lang-loop-hud .ytll-mobile-tab,
 #yt-lang-loop-hud .ytll-mobile-only {
   display: none;

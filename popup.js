@@ -710,6 +710,7 @@ async function clearVideoCache() {
     if (!result?.ok) {
       throw new Error(result?.reason || "Could not clear the video cache.");
     }
+    await browser.storage.local.set({ videoDubVoices: {} });
     await refreshAfterVideoCacheClear();
     showStatus("Video cache cleared");
   } catch (err) {

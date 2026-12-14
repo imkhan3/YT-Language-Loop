@@ -17,6 +17,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
   });
   let runtimeHandler = async () => ({ ok: true });
   let storedSettings = {};
+  let storageWriteHook = async () => {};
   let decoderRate;
   const audios = [];
   const intervals = new Map();
@@ -118,7 +119,10 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
     storage: {
       local: {
         async get() { return structuredClone(storedSettings); },
-        async set(value) { Object.assign(storedSettings, structuredClone(value)); }
+        async set(value) {
+          await storageWriteHook(value);
+          Object.assign(storedSettings, structuredClone(value));
+        }
       },
       onChanged: { addListener(listener) { storageListener = listener; } }
     }
@@ -187,7 +191,7 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
           waitingForDubBuffer = waitBuffer;
           syncLoopTickerState();
         },
-        normalizeTtsSettings, getActiveAzureVoice, loadSettings,
+        normalizeTtsSettings, getActiveAzureVoice, loadSettings, pruneVideoDubVoices,
         setNormalizedTts(value) { ttsSettings = normalizeTtsSettings(value); },
         setManualSrt(value) { usingSrt = value; },
         addUrl(index, url) {
@@ -228,7 +232,8 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
         activeAudio() { return dubAudio; },
         savedMute() { return videoMutedBeforeDub; },
         activeCue() { return activeDubCueIdx; },
-        boostActive() { return deadAirBoostActive; }
+        boostActive() { return deadAirBoostActive; },
+        videoVoices() { return structuredClone(videoDubVoices); }
       };
     })();`);
   vm.runInNewContext(source, context);
@@ -254,9 +259,11 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
     setPageHandler(handler) { pageHandler = handler; },
     setRuntimeHandler(handler) { runtimeHandler = handler; },
     setStoredSettings(value) { storedSettings = structuredClone(value); },
+    setStorageWriteHook(fn) { storageWriteHook = fn; },
     getStoredSettings() { return structuredClone(storedSettings); },
     changeTts(value) { storageListener({ ttsSettings: { newValue: value } }, "local"); },
     changeSettings(value) { storageListener({ settings: { newValue: value } }, "local"); },
+    changeVideoDubVoices(value) { storageListener({ videoDubVoices: { newValue: value } }, "local"); },
     changeBoth(settings, tts) {
       storageListener({ settings: { newValue: settings }, ttsSettings: { newValue: tts } }, "local");
     },
@@ -406,7 +413,7 @@ test("settings and navigation stop and restart the ticker", async () => {
   assert.equal(h.intervalCount(), 0);
 });
 
-test("the ticker stops when the final block finishes", () => {
+test("the ticker stops when the final block finishes and restarts for the next video", async () => {
   const h = createHarness();
   h.hooks.setup({ playbacks: passes, numPlaybacks: 1 }, { dubMode: "off" }, [
     { start: 0, end: 1, sourceText: "source", targetText: "target" }
@@ -416,6 +423,14 @@ test("the ticker stops when the final block finishes", () => {
   h.hooks.setTickerState("video1", true, true, false, false);
   h.tick();
   assert.equal(h.intervalCount(), 0);
+  await h.hooks.initForCurrentVideo();
+  assert.equal(h.intervalCount(), 0);
+  h.setStoredSettings({ srt_video2: [
+    { start: 0, end: 1, sourceText: "next", targetText: "target" }
+  ] });
+  h.window.location.href = "https://www.youtube.com/watch?v=video2";
+  await h.hooks.initForCurrentVideo();
+  assert.equal(h.intervalCount(), 1);
 });
 
 async function startFinishedDub(cues, initialTime = 0.1) {
@@ -658,6 +673,7 @@ test("rotation history survives reload and unsupported languages use the configu
   await new Promise(resolve => setImmediate(resolve));
   const stored = first.getStoredSettings();
   assert.equal(stored.lastRotatedVoiceByLang.ar, previous);
+  assert.equal(stored.videoDubVoices["video1::ar"].voice, previous);
 
   const reloaded = createHarness();
   reloaded.setStoredSettings({
@@ -667,13 +683,112 @@ test("rotation history survives reload and unsupported languages use the configu
   });
   await reloaded.hooks.loadSettings();
   await reloaded.hooks.initForCurrentVideo();
+  assert.equal(reloaded.hooks.getActiveAzureVoice(), previous);
+  reloaded.window.location.href = "https://www.youtube.com/watch?v=video2";
+  await reloaded.hooks.initForCurrentVideo();
   assert.notEqual(reloaded.hooks.getActiveAzureVoice(), previous);
+  reloaded.window.location.href = "https://www.youtube.com/watch?v=video1";
+  await reloaded.hooks.initForCurrentVideo();
+  assert.equal(reloaded.hooks.getActiveAzureVoice(), previous);
+
+  const expired = createHarness();
+  expired.setStoredSettings({
+    ...stored,
+    settings: { enabled: false, targetLang: "ar" },
+    ttsSettings: { autoRotateVoice: true },
+    videoDubVoices: { "video1::ar": {
+      voice: previous, updatedAt: Date.now() - (7 * 24 * 60 * 60 * 1000 + 1000)
+    } }
+  });
+  await expired.hooks.loadSettings();
+  await expired.hooks.initForCurrentVideo();
+  assert.notEqual(expired.hooks.getActiveAzureVoice(), previous);
 
   const otherLanguage = createHarness();
   otherLanguage.hooks.setup({ targetLang: "fr" }, {
     autoRotateVoice: true, azureVoice: "fr-FR-DeniseNeural"
   }, []);
   assert.equal(otherLanguage.hooks.getActiveAzureVoice(), "fr-FR-DeniseNeural");
+});
+
+test("video voice pruning keeps valid recent entries and the newest 100", () => {
+  const h = createHarness();
+  const now = Date.now();
+  const voice = "ar-EG-SalmaNeural";
+  const entries = Object.fromEntries(Array.from({ length: 105 }, (_, index) =>
+    [`video${index}::ar`, { voice, updatedAt: now - index }]));
+  entries["expired::ar"] = { voice, updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1 };
+  entries["bad::ar"] = { voice: "en-US-GuyNeural", updatedAt: now };
+  entries["bad::constructor"] = { voice, updatedAt: now };
+  entries["::ar"] = { voice, updatedAt: now };
+  entries["bad::en::ar"] = { voice, updatedAt: now };
+  entries["badtime::ar"] = { voice, updatedAt: "today" };
+  const result = h.hooks.pruneVideoDubVoices(entries, now);
+  assert.equal(Object.keys(result).length, 100);
+  assert.ok(result["video0::ar"]);
+  assert.ok(result["video99::ar"]);
+  assert.equal(result["video100::ar"], undefined);
+  assert.equal(result["expired::ar"], undefined);
+  assert.equal(result["bad::ar"], undefined);
+  assert.equal(Object.keys(h.hooks.pruneVideoDubVoices(null, now)).length, 0);
+  const boundary = h.hooks.pruneVideoDubVoices({
+    "boundary::ar": { voice, updatedAt: now - 7 * 24 * 60 * 60 * 1000 }
+  }, now);
+  assert.ok(boundary["boundary::ar"]);
+});
+
+test("shuffle persists the new per-video voice across reload", async () => {
+  const h = createHarness();
+  h.hooks.setup({ enabled: false, targetLang: "ar" }, { autoRotateVoice: true }, []);
+  const previous = h.hooks.getActiveAzureVoice();
+  const result = await h.message({ type: "YTLL_SHUFFLE_DUB_VOICE" });
+  assert.equal(result.ok, true);
+  assert.notEqual(result.voice, previous);
+  const stored = h.getStoredSettings();
+  assert.equal(stored.videoDubVoices["video1::ar"].voice, result.voice);
+  const reloaded = createHarness();
+  reloaded.setStoredSettings({
+    ...stored,
+    settings: { enabled: false, targetLang: "ar" },
+    ttsSettings: { autoRotateVoice: true }
+  });
+  await reloaded.hooks.loadSettings();
+  await reloaded.hooks.initForCurrentVideo();
+  assert.equal(reloaded.hooks.getActiveAzureVoice(), result.voice);
+});
+
+test("shuffle reports a voice persistence failure", async () => {
+  const h = createHarness();
+  h.hooks.setup({ enabled: false, targetLang: "ar" }, { autoRotateVoice: true }, []);
+  h.setStorageWriteHook(() => Promise.reject(new Error("Storage unavailable")));
+  const result = await h.message({ type: "YTLL_SHUFFLE_DUB_VOICE" });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /save voice rotation/);
+});
+
+test("video cache clear waits for pending voice writes; audio cache clear keeps voice locks", async () => {
+  const h = createHarness();
+  h.hooks.setup({ enabled: false, targetLang: "ar" }, { autoRotateVoice: true }, []);
+  let finishWrite;
+  h.setStorageWriteHook(value => value.lastRotatedVoiceByLang
+    ? new Promise(resolve => { finishWrite = resolve; }) : Promise.resolve());
+  const previous = h.hooks.getActiveAzureVoice();
+  await new Promise(resolve => setImmediate(resolve));
+  const clearing = h.message({ type: "YTLL_VIDEO_CACHE_CLEARED" });
+  finishWrite();
+  await clearing;
+  assert.deepEqual(h.getStoredSettings().videoDubVoices, {});
+  assert.equal(h.getStoredSettings().lastRotatedVoiceByLang.ar, previous);
+
+  const other = createHarness();
+  other.hooks.setup({ enabled: false, targetLang: "ar" }, { autoRotateVoice: true }, []);
+  other.hooks.getActiveAzureVoice();
+  await new Promise(resolve => setImmediate(resolve));
+  const before = other.getStoredSettings().videoDubVoices;
+  await other.message({ type: "YTLL_TTS_CACHE_CLEARED" });
+  assert.deepEqual(other.getStoredSettings().videoDubVoices, before);
+  other.changeVideoDubVoices({});
+  assert.equal(Object.keys(other.hooks.videoVoices()).length, 0);
 });
 
 test("shuffle changes the locked voice, invalidates audio, and prefetches immediately", async () => {

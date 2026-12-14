@@ -45,13 +45,16 @@
       "en-GB-SoniaNeural", "en-GB-RyanNeural", "en-AU-NatashaNeural", "en-AU-WilliamNeural"
     ]
   };
+  const VIDEO_DUB_VOICE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const MAX_VIDEO_DUB_VOICES = 100;
 
   let settings = structuredClone(DEFAULT_SETTINGS);
   let ttsSettings = { ...DEFAULT_TTS_SETTINGS };
   let currentVideoId = "";
   let activeVideoDubVoice = "";
   const lastRotatedVoiceByLang = {};
-  let voiceRotationSavePromise = Promise.resolve();
+  let videoDubVoices = {};
+  let voiceRotationSavePromise = Promise.resolve(true);
   let cues = [];
   let blocks = [];
   let videoMetadata = { title: "", channel: "" };
@@ -159,7 +162,6 @@
     root: null,
     statusText: null,
     metaText: null,
-    toggleBtn: null,
     prevBtn: null,
     nextBtn: null,
     prevCueBtn: null,
@@ -1719,19 +1721,52 @@
     return defaultVoiceForTargetLang(settings.targetLang);
   }
 
+  function pruneVideoDubVoices(rawMap, now = Date.now()) {
+    if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return {};
+    return Object.fromEntries(Object.entries(rawMap).reverse().filter(([key, entry]) => {
+      const match = /^([A-Za-z0-9_-]+)::([a-z]+)$/.exec(key);
+      const pool = match && DUB_VOICE_POOLS[match[2]];
+      return Array.isArray(pool) && entry && typeof entry.voice === "string" &&
+        pool.includes(entry.voice) && Number.isFinite(entry.updatedAt) &&
+        now - entry.updatedAt <= VIDEO_DUB_VOICE_TTL_MS;
+    }).sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, MAX_VIDEO_DUB_VOICES)
+      .map(([key, entry]) => [key, { voice: entry.voice, updatedAt: entry.updatedAt }]));
+  }
+
   function pickDubVoiceForVideo(targetLang, { forceNew = false } = {}) {
     const baseLang = typeof targetLang === "string" ? targetLang.toLowerCase().split("-")[0] : "";
     const pool = DUB_VOICE_POOLS[baseLang];
-    if (!ttsSettings.autoRotateVoice || !pool) return getConfiguredAzureVoice();
+    if (!ttsSettings.autoRotateVoice || !Array.isArray(pool)) return getConfiguredAzureVoice();
     if (activeVideoDubVoice && !forceNew) return activeVideoDubVoice;
+    const now = Date.now();
+    videoDubVoices = pruneVideoDubVoices(videoDubVoices, now);
+    const videoKey = `${currentVideoId}::${baseLang}`;
+    const savedEntry = currentVideoId && videoDubVoices[videoKey];
+    if (!forceNew && savedEntry && pool.includes(savedEntry.voice)) {
+      activeVideoDubVoice = savedEntry.voice;
+      return activeVideoDubVoice;
+    }
     const choices = pool.filter(voice => voice !== lastRotatedVoiceByLang[baseLang] &&
       (!forceNew || voice !== activeVideoDubVoice));
-    activeVideoDubVoice = choices[Math.floor(Math.random() * choices.length)];
+    const candidates = choices.length ? choices : pool;
+    activeVideoDubVoice = candidates[Math.floor(Math.random() * candidates.length)];
     lastRotatedVoiceByLang[baseLang] = activeVideoDubVoice;
+    if (currentVideoId) {
+      delete videoDubVoices[videoKey];
+      videoDubVoices[videoKey] = { voice: activeVideoDubVoice, updatedAt: now };
+      videoDubVoices = pruneVideoDubVoices(videoDubVoices, now);
+    }
     const savedVoices = { ...lastRotatedVoiceByLang };
+    const savedVideoVoices = { ...videoDubVoices };
     voiceRotationSavePromise = voiceRotationSavePromise
-      .then(() => browser.storage.local.set({ lastRotatedVoiceByLang: savedVoices }))
-      .catch(error => console.error("[YT Lang Loop] Failed to save voice rotation history:", error));
+      .then(() => browser.storage.local.set({
+        lastRotatedVoiceByLang: savedVoices, videoDubVoices: savedVideoVoices
+      })).then(() => true)
+      .catch(error => {
+        console.error("[YT Lang Loop] Failed to save voice rotation history:", error);
+        return false;
+      });
     return activeVideoDubVoice;
   }
 
@@ -3624,10 +3659,6 @@
       copyResetTimer = setTimeout(() => { copyBtn.textContent = "Copy"; }, 1500);
     });
 
-    const toggleBtn = document.createElement("button");
-    toggleBtn.type = "button";
-    toggleBtn.className = "ytll-toggle";
-
     const loadSrtBtn = document.createElement("button");
     loadSrtBtn.type = "button";
     loadSrtBtn.textContent = "Load .SRT";
@@ -3781,23 +3812,6 @@
       adjustCurrentPassSpeed(0.05);
     });
 
-    toggleBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      unlockDubAudio();
-      loopActive = !loopActive;
-      if (loopActive) keepAudioPipelineWarm();
-      const video = getVideoElement();
-      if (!loopActive && video) {
-        setDubMuteActive(false, video);
-        waitingForDubEnd = false;
-        video.playbackRate = 1.0;
-      } else if (loopActive && settings.enabled && blocks.length > 0) {
-        applyPassSettings(currentPassIdx);
-      }
-      syncLoopTickerState();
-      updateHud();
-    });
-
     actions.appendChild(prevBtn);
     actions.appendChild(nextBtn);
     actions.appendChild(prevCueBtn);
@@ -3807,7 +3821,6 @@
     actions.appendChild(speedDecBtn);
     actions.appendChild(speedIncBtn);
     actions.appendChild(copyBtn);
-    actions.appendChild(toggleBtn);
     actions.appendChild(loadSrtBtn);
     actions.appendChild(clearSrtBtn);
     actions.appendChild(swapLangsBtn);
@@ -3869,7 +3882,6 @@
       root,
       statusText,
       metaText,
-      toggleBtn,
       prevBtn,
       nextBtn,
       prevCueBtn,
@@ -3924,9 +3936,6 @@
     }
     hud.root.classList.remove("ytll-hidden");
 
-    hud.toggleBtn.textContent = loopActive ? "Pause Loop" : "Resume Loop";
-    hud.toggleBtn.classList.toggle("ytll-paused", !loopActive);
-
     if (blocks.length === 0) {
       hud.statusText.textContent = "Loop: Waiting for captions (enable CC or Load .SRT)...";
       hud.metaText.textContent = [videoStorageStatus(), captionLoadError, translationError, translationNotice, dubFeedback].filter(Boolean).join(" | ");
@@ -3934,7 +3943,7 @@
     }
 
     if (!loopActive) {
-      hud.statusText.textContent = "Loop Paused (1.00x)";
+      hud.statusText.textContent = "Loop Finished (1.00x)";
       hud.metaText.textContent = [
         `Block ${currentBlockIdx + 1}/${blocks.length}`,
         videoStorageStatus(),
@@ -4291,6 +4300,7 @@
     const videoId = getVideoIdFromUrl();
     if (videoId !== currentVideoId) {
       activeVideoDubVoice = "";
+      loopActive = true;
       resetTranslationState();
     }
     if (!videoId) {
@@ -4500,11 +4510,14 @@
 
   async function loadSettings() {
     try {
-      const stored = await browser.storage.local.get(["settings", "ttsSettings", "lastRotatedVoiceByLang"]);
+      const stored = await browser.storage.local.get([
+        "settings", "ttsSettings", "lastRotatedVoiceByLang", "videoDubVoices"
+      ]);
       if (stored.settings) {
         settings = { ...structuredClone(DEFAULT_SETTINGS), ...stored.settings };
       }
       ttsSettings = normalizeTtsSettings(stored.ttsSettings);
+      videoDubVoices = pruneVideoDubVoices(stored.videoDubVoices);
       for (const [language, pool] of Object.entries(DUB_VOICE_POOLS)) {
         const voice = stored.lastRotatedVoiceByLang?.[language];
         if (pool.includes(voice)) lastRotatedVoiceByLang[language] = voice;
@@ -4597,6 +4610,9 @@
       stopDubPlayback(true);
       clearDubAudioUrls();
       ensureDubPrefetchForCurrentBlock();
+      if (!await voiceRotationSavePromise) {
+        return { ok: false, reason: "Could not save voice rotation history." };
+      }
       return { ok: true, voice };
     }
     if (message?.type === "YTLL_GET_TRANSCRIPT") {
@@ -4643,6 +4659,14 @@
       videoCacheSuppressed = false;
       videoCacheSource = "none";
       videoCacheSavedAt = null;
+      videoDubVoices = {};
+      const clearVoices = voiceRotationSavePromise.then(() =>
+        browser.storage.local.set({ videoDubVoices: {} }));
+      voiceRotationSavePromise = clearVoices.then(() => true).catch(error => {
+        console.error("[YT Lang Loop] Failed to clear video dub voices:", error);
+        return false;
+      });
+      await clearVoices;
       notifyTranscriptUpdated();
       updateHud();
       return { ok: true };
@@ -4704,6 +4728,13 @@
 
   browser.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
+
+    if (changes.videoDubVoices) {
+      const savedVoices = changes.videoDubVoices.newValue;
+      if (!savedVoices || (typeof savedVoices === "object" && Object.keys(savedVoices).length === 0)) {
+        videoDubVoices = {};
+      }
+    }
 
     let geminiSettingsChanged = false;
     let dubModeChanged = false;

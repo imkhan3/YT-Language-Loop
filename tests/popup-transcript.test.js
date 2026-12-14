@@ -840,6 +840,26 @@ test("shows a helpful empty state when the active tab cannot provide a transcrip
   );
 });
 
+test("clearing video cache also clears persistent voice locks", async () => {
+  const h = createHarness({ videoDubVoices: {
+    "video1::ar": { voice: "ar-EG-SalmaNeural", updatedAt: Date.now() }
+  } }, true);
+  await h.hooks.init();
+  await h.element("clearVideoCacheBtn").dispatch("click");
+  assert.deepEqual(h.stored.videoDubVoices, {});
+  assert.ok(h.sent.some(message => message.type === "YTLL_VIDEO_CACHE_CLEARED"));
+
+  const noTab = createHarness({ videoDubVoices: {
+    "video1::ar": { voice: "ar-EG-SalmaNeural", updatedAt: Date.now() }
+  } }, true);
+  await noTab.hooks.init();
+  noTab.hooks.setTab(null);
+  noTab.setQuery(async () => []);
+  await noTab.element("clearVideoCacheBtn").dispatch("click");
+  assert.deepEqual(noTab.stored.videoDubVoices, {});
+  assert.equal(noTab.sent.some(message => message.type === "YTLL_VIDEO_CACHE_CLEARED"), false);
+});
+
 test("clearing audio cache notifies the active tab after storage is cleared", async () => {
   const h = createHarness();
   await h.element("clearTtsCacheBtn").dispatch("click");

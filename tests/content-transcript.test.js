@@ -1784,6 +1784,7 @@ test("HUD pass controls navigate within and across blocks and clamp at both ends
     const actions = root.children.find(child => child.className === "ytll-actions");
     assert.deepEqual(actions.children.slice(0, 8).map(child => child.textContent),
       ["◀ Seg", "Seg ▶", "◀ Sub", "Sub ▶", "◀ Pass", "Pass ▶", "− Spd", "Spd +"]);
+    assert.equal(actions.children.some(child => /^(Pause|Resume) Loop$/.test(child.textContent)), false);
     const prev = actions.children[4];
     const next = actions.children[5];
     for (const [button, label] of [[prev, "Previous pass"], [next, "Next pass"]]) {
@@ -1814,6 +1815,21 @@ test("HUD pass controls navigate within and across blocks and clamp at both ends
     h.hooks.seed("video1", []);
     await click(next, 0, 0, 5.75);
     await click(prev, 0, 0, 5.75);
+  }
+});
+
+test("the HUD reports finished loops without a pause or resume control", () => {
+  for (const mobile of [false, true]) {
+    const h = createHarness({ player: true, mobile });
+    h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+    h.hooks.setEnabled(true);
+    h.hooks.disableLoop();
+    h.changeSettings(h.hooks.settingsSnapshot());
+    const root = (mobile ? h.documentElement : h.player).children
+      .find(child => child.id === "yt-lang-loop-hud");
+    const actions = root.children.find(child => child.className === "ytll-actions");
+    assert.equal(h.hooks.statusText(), "Loop Finished (1.00x)");
+    assert.equal(actions.children.some(child => /^(Pause|Resume) Loop$/.test(child.textContent)), false);
   }
 });
 
