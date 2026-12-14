@@ -680,6 +680,7 @@ test("layout-only settings update subtitle scale and mobile positions without re
   assert.equal(overlay.style["--ytll-sub-scale"], "1.35");
   assert.equal(overlay.style.bottom, "28%");
   assert.equal(root.style.top, "71%");
+  assert.equal(root.style["--ytll-mobile-top"], "71vh");
   assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, 0);
   assert.equal((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).cues.length, 1);
   h.changeSettings({ ...h.hooks.settingsSnapshot(), subtitleScale: 4, mobileSubtitleBottomPct: -10,
@@ -693,6 +694,7 @@ test("layout-only settings update subtitle scale and mobile positions without re
   h.hooks.renderCustomSubtitle();
   assert.equal(overlay.style.bottom, "4%");
   assert.equal(root.style.top, undefined);
+  assert.equal(root.style["--ytll-mobile-top"], undefined);
   assert.equal(overlay.style["--ytll-sub-scale"], "1.5");
   h.changeSettings({ ...h.hooks.settingsSnapshot(), mobileSubtitleBottomPct: 33 });
   assert.equal(overlay.style.bottom, "33%");
@@ -819,6 +821,76 @@ test("subtitle pointer drag works on desktop and stops propagation", () => {
   assert.ok(stopped >= 4);
 });
 
+test("mobile bubble toggles controls, leaves actions open, and resets on desktop resize", () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  h.hooks.setEnabled(true);
+  h.hooks.ensureHudMounted();
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const tab = root.children[0];
+  const actions = root.children.find(child => child.className === "ytll-actions");
+  assert.equal(tab.textContent, "Loop");
+  assert.equal(root.classList.contains("ytll-mobile-open"), false);
+  assert.equal(tab["aria-expanded"], "false");
+  assert.equal(tab.title, "Open loop controls");
+  tab.dispatchBubbling("click");
+  assert.equal(root.classList.contains("ytll-mobile-open"), true);
+  assert.equal(tab["aria-expanded"], "true");
+  assert.equal(tab.title, "Close loop controls");
+  assert.equal(tab["aria-label"], tab.title);
+  actions.children.find(child => child.textContent === "Spd +").dispatchBubbling("click");
+  assert.equal(root.classList.contains("ytll-mobile-open"), true);
+  tab.dispatchBubbling("click");
+  assert.equal(root.classList.contains("ytll-mobile-open"), false);
+  assert.equal(tab["aria-expanded"], "false");
+  assert.equal(tab["aria-label"], "Open loop controls");
+  tab.dispatchBubbling("click");
+  h.setMobile(false);
+  h.hooks.ensureHudMounted();
+  assert.equal(root.parentElement, h.player);
+  assert.equal(root.classList.contains("ytll-mobile-open"), false);
+  assert.equal(tab["aria-expanded"], "false");
+  assert.equal(tab.title, "Open loop controls");
+  assert.equal(tab["aria-label"], tab.title);
+  h.setMobile(true);
+  h.hooks.ensureHudMounted();
+  assert.equal(root.parentElement, h.documentElement);
+  assert.equal(root.classList.contains("ytll-mobile-open"), false);
+});
+
+test("mobile bubble CSS hides closed controls and preserves the disabled HUD", () => {
+  const css = fs.readFileSync(path.join(__dirname, "..", "content.css"), "utf8");
+  const mobile = css.slice(css.indexOf("@media (max-width: 700px)"), css.indexOf("#yt-lang-loop-subtitle {"));
+  const rules = Array.from(mobile.matchAll(/([^{}]+)\{([^{}]*)\}/g), match => ({
+    selectors: match[1].split(",").map(selector => selector.trim()),
+    body: match[2]
+  }));
+  const bodyFor = selector => {
+    const rule = rules.find(item => item.selectors.includes(selector));
+    assert.ok(rule, `Missing mobile CSS rule: ${selector}`);
+    return rule.body;
+  };
+  const closedInfo = "#yt-lang-loop-hud:not(.ytll-mobile-open) .ytll-info";
+  const closedActions = "#yt-lang-loop-hud:not(.ytll-mobile-open) .ytll-actions";
+  assert.match(bodyFor(closedInfo), /display:\s*none\s*;/);
+  assert.match(bodyFor(closedActions), /display:\s*none\s*;/);
+  assert.match(bodyFor("#yt-lang-loop-hud.ytll-minimized:not(.ytll-mobile-open)"), /padding:\s*0\s*;/);
+  const tab = bodyFor("#yt-lang-loop-hud .ytll-mobile-tab");
+  assert.match(tab, /width:\s*46px\s*;/);
+  assert.match(tab, /height:\s*46px\s*;/);
+  assert.match(tab, /box-sizing:\s*border-box\s*;/);
+  assert.match(tab, /border-radius:\s*50%\s*;/);
+  assert.match(tab, /opacity:\s*0\.72\s*;/);
+  assert.match(bodyFor("#yt-lang-loop-hud.ytll-mobile-open .ytll-mobile-tab"), /opacity:\s*1\s*;/);
+  assert.match(bodyFor("#yt-lang-loop-hud.ytll-hud-error .ytll-mobile-tab"), /opacity:\s*1\s*;/);
+  const open = bodyFor("#yt-lang-loop-hud.ytll-mobile-open:not(.ytll-hidden)");
+  assert.match(open, /display:\s*grid\s*;/);
+  assert.match(open, /transform:\s*translateY\(clamp\(/);
+  assert.match(open, /"info tab"\s*"actions actions"/);
+  assert.match(css, /#yt-lang-loop-hud\.ytll-hidden\s*\{\s*display:\s*none\s*;/);
+  assert.match(bodyFor("#yt-lang-loop-hud.ytll-mobile-open .ytll-actions"), /grid-template-columns:\s*repeat\(2,/);
+});
+
 test("mobile Loop tab supports drag without swallowing later taps", () => {
   const h = createHarness({ player: true, mobile: true, pointer: true });
   h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
@@ -835,6 +907,7 @@ test("mobile Loop tab supports drag without swallowing later taps", () => {
   tab.dispatch("pointerdown", { pointerId: 2, clientY: 300, button: 0 });
   tab.dispatch("pointermove", { pointerId: 2, clientY: 420 });
   assert.equal(root.style.top, "70%");
+  assert.equal(root.style["--ytll-mobile-top"], "70vh");
   h.hooks.ensureHudMounted();
   assert.equal(root.style.top, "70%");
   tab.dispatch("pointerup", { pointerId: 2 });

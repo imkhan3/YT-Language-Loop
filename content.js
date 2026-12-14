@@ -3437,9 +3437,12 @@
   function applyMobileTabPosition(root) {
     if (!root?.style) return;
     if (isMobileLayout()) {
-      root.style.top = `${tabDrag?.value ?? clampNumber(Number(settings.mobileTabTopPct), 12, 88, 50)}%`;
+      const position = tabDrag?.value ?? clampNumber(Number(settings.mobileTabTopPct), 12, 88, 50);
+      root.style.top = `${position}%`;
+      root.style.setProperty("--ytll-mobile-top", `${position}vh`);
     } else {
       root.style.removeProperty?.("top");
+      root.style.removeProperty?.("--ytll-mobile-top");
     }
   }
 
@@ -3462,6 +3465,12 @@
     const mobileLayout = isMobileLayout();
     const hudParent = mobileLayout ? document.documentElement : player;
     if (hud.root && hud.root.isConnected) {
+      if (!mobileLayout && hud.root.classList.contains("ytll-mobile-open")) {
+        hud.root.classList.remove("ytll-mobile-open");
+        hud.mobileTabBtn.title = "Open loop controls";
+        hud.mobileTabBtn.setAttribute("aria-label", hud.mobileTabBtn.title);
+        hud.mobileTabBtn.setAttribute("aria-expanded", "false");
+      }
       if (hud.root.parentElement !== hudParent) hudParent.appendChild(hud.root);
       if (hud.subtitleOverlay && hud.subtitleOverlay.parentElement !== player) {
         player.appendChild(hud.subtitleOverlay);

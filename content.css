@@ -185,46 +185,70 @@
   #yt-lang-loop-hud {
     position: fixed;
     top: 50%;
-    right: 0;
-    width: min(340px, calc(100vw - 12px));
-    max-width: calc(100% - 12px);
+    right: 10px;
+    width: auto;
+    max-width: calc(100vw - 20px);
+    max-height: none;
+    overflow: visible;
+    z-index: 2147483647;
+    display: block;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    backdrop-filter: none;
+    box-shadow: none;
+    transform: translateY(-50%);
+    transition: opacity 0.18s ease;
+  }
+
+  #yt-lang-loop-hud.ytll-mobile-open:not(.ytll-hidden) {
+    right: 8px;
+    width: min(340px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
     max-height: 75vh;
     overflow-y: auto;
-    z-index: 2147483647;
     display: grid;
-    grid-template-columns: 38px minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) 46px;
     grid-template-areas:
-      "tab info"
-      "tab actions";
-    align-items: stretch;
-    gap: 5px 8px;
-    padding: 7px;
-    border-radius: 10px 0 0 10px;
-    transform: translate(0, -50%) translateX(calc(100% - 38px));
-    transition: transform 0.22s ease;
+      "info tab"
+      "actions actions";
+    align-items: start;
+    gap: 6px 8px;
+    padding: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 12px;
+    background: rgba(15, 18, 24, 0.92);
+    backdrop-filter: blur(6px);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    transform: translateY(clamp(
+      calc(8px - var(--ytll-mobile-top, 50vh)),
+      -50%,
+      calc(100vh - var(--ytll-mobile-top, 50vh) - 100% - 8px)
+    ));
   }
 
-  #yt-lang-loop-hud.ytll-mobile-open {
-    transform: translate(0, -50%);
+  #yt-lang-loop-hud.ytll-minimized:not(.ytll-mobile-open) {
+    padding: 0;
   }
 
-  #yt-lang-loop-hud.ytll-minimized {
-    padding: 7px;
-    gap: 5px 8px;
-  }
-
-  #yt-lang-loop-hud.ytll-minimized .ytll-meta {
+  #yt-lang-loop-hud.ytll-mobile-open.ytll-minimized .ytll-meta {
     display: block;
   }
 
-  #yt-lang-loop-hud.ytll-minimized .ytll-actions {
+  #yt-lang-loop-hud.ytll-mobile-open.ytll-minimized .ytll-actions {
     display: grid;
   }
 
-  #yt-lang-loop-hud.ytll-minimized .ytll-status {
+  #yt-lang-loop-hud.ytll-mobile-open.ytll-minimized .ytll-status {
     max-width: none;
     overflow: visible;
     white-space: normal;
+  }
+
+  #yt-lang-loop-hud:not(.ytll-mobile-open) .ytll-info,
+  #yt-lang-loop-hud:not(.ytll-mobile-open) .ytll-actions {
+    display: none;
   }
 
   #yt-lang-loop-hud .ytll-mobile-only {
@@ -239,18 +263,37 @@
 
   #yt-lang-loop-hud .ytll-mobile-tab {
     grid-area: tab;
-    display: block;
-    min-width: 38px;
-    padding: 8px 6px;
-    border: 1px solid rgba(255, 255, 255, 0.28);
-    border-radius: 7px;
-    background: #0060df;
+    justify-self: end;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    width: 46px;
+    height: 46px;
+    min-width: 46px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.32);
+    border-radius: 50%;
+    background: rgba(0, 96, 223, 0.92);
     color: #ffffff;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
     font: inherit;
+    font-size: 11px;
     font-weight: 700;
-    writing-mode: vertical-rl;
+    line-height: 1.05;
+    text-align: center;
+    writing-mode: horizontal-tb;
     cursor: pointer;
     touch-action: none;
+    opacity: 0.72;
+    transition: opacity 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+  }
+
+  #yt-lang-loop-hud.ytll-mobile-open .ytll-mobile-tab,
+  #yt-lang-loop-hud .ytll-mobile-tab:hover,
+  #yt-lang-loop-hud .ytll-mobile-tab:focus-visible,
+  #yt-lang-loop-hud.ytll-hud-error .ytll-mobile-tab {
+    opacity: 1;
   }
 
   #yt-lang-loop-hud .ytll-mobile-tab:focus-visible {
@@ -272,7 +315,8 @@
     max-width: calc(100vw - 64px);
   }
 
-  #yt-lang-loop-hud .ytll-info {
+  #yt-lang-loop-hud.ytll-mobile-open .ytll-info {
+    display: flex;
     grid-area: info;
     min-width: 0;
   }
@@ -281,7 +325,7 @@
     overflow-wrap: anywhere;
   }
 
-  #yt-lang-loop-hud .ytll-actions {
+  #yt-lang-loop-hud.ytll-mobile-open .ytll-actions {
     grid-area: actions;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
