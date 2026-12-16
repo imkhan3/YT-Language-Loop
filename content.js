@@ -169,16 +169,21 @@
     prevBtn: null,
     nextBtn: null,
     prevCueBtn: null,
-    nextCueBtn: null,
     prevPassBtn: null,
     nextPassBtn: null,
     speedDecBtn: null,
     speedIncBtn: null,
+    speedReadout: null,
     swapLangsBtn: null,
     copyBtn: null,
     loadSrtBtn: null,
     clearSrtBtn: null,
     mobileTabBtn: null,
+    mobileMoreBtn: null,
+    mobilePopover: null,
+    mobileSecondary: null,
+    info: null,
+    actions: null,
     minimizeBtn: null,
     settingsBtn: null,
     subtitleOverlay: null,
@@ -3511,6 +3516,50 @@
     button.setAttribute("aria-expanded", String(!minimized));
   }
 
+  function createSvgIcon(paths, viewBox = "0 0 24 24") {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    for (const [name, value] of Object.entries({
+      viewBox, width: "18", height: "18", "aria-hidden": "true", fill: "none",
+      stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round",
+      "stroke-linejoin": "round"
+    })) svg.setAttribute(name, value);
+    for (const d of paths) {
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", d);
+      svg.appendChild(path);
+    }
+    return svg;
+  }
+
+  function setHudButtonIcon(button, paths, label, iconAfter = false) {
+    if (!iconAfter || label === undefined) button.appendChild(createSvgIcon(paths));
+    if (label !== undefined) {
+      const span = document.createElement("span");
+      span.className = "ytll-btn-label";
+      span.textContent = label;
+      button.appendChild(span);
+      if (iconAfter) button.appendChild(createSvgIcon(paths));
+    }
+    button.setAttribute("aria-label", button.title);
+  }
+
+  function arrangeHudForLayout(mobile) {
+    if (mobile) {
+      hud.mobilePopover.insertBefore(hud.info, hud.mobileSecondary);
+      for (const button of [hud.prevPassBtn, hud.nextPassBtn, hud.swapLangsBtn,
+        hud.loadSrtBtn, hud.clearSrtBtn, hud.settingsBtn]) hud.mobileSecondary.appendChild(button);
+      for (const element of [hud.prevCueBtn, hud.prevBtn, hud.nextBtn, hud.copyBtn, hud.speedIncBtn,
+        hud.speedReadout, hud.speedDecBtn, hud.mobileMoreBtn]) hud.actions.appendChild(element);
+    } else {
+      hud.root.insertBefore(hud.info, hud.actions);
+      for (const element of [hud.prevBtn, hud.nextBtn, hud.prevCueBtn, hud.prevPassBtn,
+        hud.nextPassBtn, hud.speedDecBtn, hud.speedIncBtn, hud.speedReadout, hud.copyBtn,
+        hud.loadSrtBtn, hud.clearSrtBtn, hud.swapLangsBtn, hud.settingsBtn, hud.mobileMoreBtn]) {
+        hud.actions.appendChild(element);
+      }
+    }
+  }
+
   function ensureHudMounted() {
     const player = document.getElementById("movie_player");
     if (!player) return;
@@ -3521,11 +3570,18 @@
     const mobileLayout = isMobileLayout();
     const hudParent = mobileLayout ? document.documentElement : player;
     if (hud.root && hud.root.isConnected) {
-      if (!mobileLayout && hud.root.classList.contains("ytll-mobile-open")) {
+      if (!mobileLayout) {
         hud.root.classList.remove("ytll-mobile-open");
+        hud.root.classList.remove("ytll-mobile-more-open");
+        hud.mobileMoreBtn.setAttribute("aria-expanded", "false");
         hud.mobileTabBtn.title = "Open loop controls";
-        hud.mobileTabBtn.setAttribute("aria-label", hud.mobileTabBtn.title);
+        hud.mobileTabBtn.setAttribute("aria-label",
+          `${hud.mobileTabBtn.title}${hud.root.classList.contains("ytll-hud-error") ? " (error)" : ""}`);
         hud.mobileTabBtn.setAttribute("aria-expanded", "false");
+      }
+      if (hud.mobileLayout !== mobileLayout) {
+        arrangeHudForLayout(mobileLayout);
+        hud.mobileLayout = mobileLayout;
       }
       if (hud.root.parentElement !== hudParent) hudParent.appendChild(hud.root);
       if (hud.subtitleOverlay && hud.subtitleOverlay.parentElement !== player) {
@@ -3556,8 +3612,13 @@
       }
       unlockDubAudio();
       const isOpen = root.classList.toggle("ytll-mobile-open");
+      if (!isOpen) {
+        root.classList.remove("ytll-mobile-more-open");
+        mobileMoreBtn.setAttribute("aria-expanded", "false");
+      }
       mobileTabBtn.title = isOpen ? "Close loop controls" : "Open loop controls";
-      mobileTabBtn.setAttribute("aria-label", mobileTabBtn.title);
+      mobileTabBtn.setAttribute("aria-label",
+        `${mobileTabBtn.title}${root.classList.contains("ytll-hud-error") ? " (error)" : ""}`);
       mobileTabBtn.setAttribute("aria-expanded", String(isOpen));
     });
     bindMobileVerticalDrag(mobileTabBtn, (startY, event) => {
@@ -3603,63 +3664,75 @@
 
     const prevBtn = document.createElement("button");
     prevBtn.type = "button";
-    prevBtn.textContent = "◀ Seg";
     prevBtn.title = "Previous subtitle segment";
     prevBtn.setAttribute("aria-label", prevBtn.title);
 
     const nextBtn = document.createElement("button");
     nextBtn.type = "button";
-    nextBtn.textContent = "Seg ▶";
     nextBtn.title = "Next subtitle segment";
     nextBtn.setAttribute("aria-label", nextBtn.title);
 
     const prevCueBtn = document.createElement("button");
     prevCueBtn.type = "button";
-    prevCueBtn.textContent = "◀ Sub";
     prevCueBtn.title = "Previous subtitle";
     prevCueBtn.setAttribute("aria-label", prevCueBtn.title);
 
-    const nextCueBtn = document.createElement("button");
-    nextCueBtn.type = "button";
-    nextCueBtn.textContent = "Sub ▶";
-    nextCueBtn.title = "Next subtitle";
-    nextCueBtn.setAttribute("aria-label", nextCueBtn.title);
-
     const prevPassBtn = document.createElement("button");
     prevPassBtn.type = "button";
-    prevPassBtn.textContent = "◀ Pass";
     prevPassBtn.title = "Previous pass";
     prevPassBtn.setAttribute("aria-label", prevPassBtn.title);
 
     const nextPassBtn = document.createElement("button");
     nextPassBtn.type = "button";
-    nextPassBtn.textContent = "Pass ▶";
     nextPassBtn.title = "Next pass";
     nextPassBtn.setAttribute("aria-label", nextPassBtn.title);
 
     const speedDecBtn = document.createElement("button");
     speedDecBtn.type = "button";
     speedDecBtn.className = "ytll-mobile-only";
-    speedDecBtn.textContent = "− Spd";
     speedDecBtn.title = "Decrease current pass speed";
     speedDecBtn.setAttribute("aria-label", speedDecBtn.title);
 
     const speedIncBtn = document.createElement("button");
     speedIncBtn.type = "button";
     speedIncBtn.className = "ytll-mobile-only";
-    speedIncBtn.textContent = "Spd +";
     speedIncBtn.title = "Increase current pass speed";
     speedIncBtn.setAttribute("aria-label", speedIncBtn.title);
 
+    const speedReadout = document.createElement("span");
+    speedReadout.className = "ytll-speed-readout";
+
+    const mobileMoreBtn = document.createElement("button");
+    mobileMoreBtn.type = "button";
+    mobileMoreBtn.className = "ytll-mobile-only";
+    mobileMoreBtn.title = "More loop controls";
+    mobileMoreBtn.setAttribute("aria-expanded", "false");
+    mobileMoreBtn.addEventListener("click", event => {
+      event.stopPropagation();
+      unlockDubAudio();
+      const open = root.classList.toggle("ytll-mobile-more-open");
+      mobileMoreBtn.setAttribute("aria-expanded", String(open));
+    });
+
+    const mobilePopover = document.createElement("div");
+    mobilePopover.className = "ytll-mobile-popover";
+    for (const type of ["click", "touchstart", "touchmove", "mousedown"]) {
+      mobilePopover.addEventListener(type, event => event.stopPropagation());
+    }
+    const mobileSecondary = document.createElement("div");
+    mobileSecondary.className = "ytll-mobile-secondary";
+    mobilePopover.appendChild(mobileSecondary);
+
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
-    copyBtn.textContent = "Copy";
     copyBtn.title = "Copy current and previous bilingual subtitle";
     let copyResetTimer = null;
     let copyRequest = 0;
     copyBtn.addEventListener("click", async event => {
       event.stopPropagation();
       clearTimeout(copyResetTimer);
+      copyBtn.classList.remove("ytll-copy-ok");
+      copyBtn.classList.remove("ytll-copy-fail");
       const request = ++copyRequest;
       const cueIdx = findCopyCueIndex(getVideoElement());
       const prevCue = cueIdx > 0 ? cues[cueIdx - 1] : null;
@@ -3676,18 +3749,24 @@
         }
       }
       if (request !== copyRequest) return;
-      copyBtn.textContent = label;
-      copyResetTimer = setTimeout(() => { copyBtn.textContent = "Copy"; }, 1500);
+      copyLabel.textContent = label;
+      copyBtn.classList.toggle("ytll-copy-ok", label === "Copied!");
+      copyBtn.classList.toggle("ytll-copy-fail", label !== "Copied!");
+      copyBtn.setAttribute("aria-label", label);
+      copyResetTimer = setTimeout(() => {
+        copyLabel.textContent = "Copy";
+        copyBtn.classList.remove("ytll-copy-ok");
+        copyBtn.classList.remove("ytll-copy-fail");
+        copyBtn.setAttribute("aria-label", copyBtn.title);
+      }, 1500);
     });
 
     const loadSrtBtn = document.createElement("button");
     loadSrtBtn.type = "button";
-    loadSrtBtn.textContent = "Load .SRT";
     loadSrtBtn.title = "Load dual-language subtitles for this video";
 
     const clearSrtBtn = document.createElement("button");
     clearSrtBtn.type = "button";
-    clearSrtBtn.textContent = "Clear .SRT";
     clearSrtBtn.title = "Remove saved SRT subtitles for this video";
     clearSrtBtn.hidden = !usingSrt;
 
@@ -3714,7 +3793,6 @@
     const settingsBtn = document.createElement("button");
     settingsBtn.type = "button";
     settingsBtn.className = "ytll-mobile-only";
-    settingsBtn.textContent = "Settings";
     settingsBtn.title = "Open full extension settings";
     settingsBtn.addEventListener("click", async event => {
       event.stopPropagation();
@@ -3803,12 +3881,6 @@
       stepCue(-1);
     });
 
-    nextCueBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      unlockDubAudio();
-      stepCue(1);
-    });
-
     prevPassBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       unlockDubAudio();
@@ -3833,23 +3905,40 @@
       adjustCurrentPassSpeed(0.05);
     });
 
+    setHudButtonIcon(prevBtn, ["M6 5v14", "M18 6l-9 6 9 6V6z"], "Seg");
+    setHudButtonIcon(nextBtn, ["M6 6l9 6-9 6V6z", "M18 5v14"], "Seg", true);
+    setHudButtonIcon(prevCueBtn, ["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5", "M9 12h6", "M9 16h4"], "Sub");
+    setHudButtonIcon(prevPassBtn, ["M11 6l-6 6 6 6", "M19 6l-6 6 6 6"], "Pass");
+    setHudButtonIcon(nextPassBtn, ["M5 6l6 6-6 6", "M13 6l6 6-6 6"], "Pass", true);
+    setHudButtonIcon(speedIncBtn, ["M12 5v14", "M5 12h14"]);
+    setHudButtonIcon(speedDecBtn, ["M5 12h14"]);
+    setHudButtonIcon(mobileMoreBtn, ["M5 12h.01", "M12 12h.01", "M19 12h.01"]);
+    setHudButtonIcon(copyBtn, ["M8 8h11v13H8z", "M16 8V3H4v13h4"], "Copy");
+    const copyLabel = copyBtn.lastChild;
+    setHudButtonIcon(swapLangsBtn, ["M4 8h15l-3-3", "M20 16H5l3 3"], "");
+    setHudButtonIcon(loadSrtBtn, ["M6 3h8l4 4v14H6z", "M14 3v5h4", "M12 18v-7", "M9 14l3-3 3 3"], "Load .SRT");
+    setHudButtonIcon(clearSrtBtn, ["M6 3h8l4 4v14H6z", "M14 3v5h4", "M9 12l6 6", "M15 12l-6 6"], "Clear .SRT");
+    setHudButtonIcon(settingsBtn, ["M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M12 2v3", "M12 19v3", "M2 12h3", "M19 12h3", "M4.9 4.9L7 7", "M17 17l2.1 2.1", "M19.1 4.9L17 7", "M7 17l-2.1 2.1"], "Settings");
+
     actions.appendChild(prevBtn);
     actions.appendChild(nextBtn);
     actions.appendChild(prevCueBtn);
-    actions.appendChild(nextCueBtn);
     actions.appendChild(prevPassBtn);
     actions.appendChild(nextPassBtn);
     actions.appendChild(speedDecBtn);
     actions.appendChild(speedIncBtn);
+    actions.appendChild(speedReadout);
     actions.appendChild(copyBtn);
     actions.appendChild(loadSrtBtn);
     actions.appendChild(clearSrtBtn);
     actions.appendChild(swapLangsBtn);
     actions.appendChild(settingsBtn);
+    actions.appendChild(mobileMoreBtn);
 
     root.appendChild(mobileTabBtn);
     root.appendChild(info);
     root.appendChild(actions);
+    root.appendChild(mobilePopover);
     root.appendChild(minimizeBtn);
     root.appendChild(fileInput);
 
@@ -3906,22 +3995,30 @@
       prevBtn,
       nextBtn,
       prevCueBtn,
-      nextCueBtn,
       prevPassBtn,
       nextPassBtn,
       speedDecBtn,
       speedIncBtn,
+      speedReadout,
       swapLangsBtn,
       copyBtn,
       loadSrtBtn,
       clearSrtBtn,
       mobileTabBtn,
+      mobileMoreBtn,
+      mobilePopover,
+      mobileSecondary,
+      info,
+      actions,
+      mobileLayout: null,
       minimizeBtn,
       settingsBtn,
       subtitleOverlay,
       subtitleTargetLine,
       subtitleSourceLine
     };
+    arrangeHudForLayout(mobileLayout);
+    hud.mobileLayout = mobileLayout;
   }
 
   function videoStorageStatus() {
@@ -3940,13 +4037,16 @@
     if (hud.swapLangsBtn) {
       const src = (settings.sourceLang || "en").toUpperCase();
       const tgt = (settings.targetLang || "ar").toUpperCase();
-      hud.swapLangsBtn.textContent = `⇄ ${src}→${tgt}`;
+      hud.swapLangsBtn.lastChild.textContent = `${src}→${tgt}`;
     }
+    hud.speedReadout.textContent = `${computePassSpeed(currentPassIdx).toFixed(2)}x`;
     hud.clearSrtBtn.hidden = !usingSrt;
     applyHudMinimized(hud.root, hud.minimizeBtn);
     const hasError = Boolean(translationError || dubFeedbackIsError || captionLoadError);
     hud.root.classList.toggle("ytll-hud-error", hasError);
     hud.mobileTabBtn.textContent = hasError ? "Loop !" : "Loop";
+    hud.mobileTabBtn.setAttribute("aria-label",
+      `${hud.mobileTabBtn.title}${hasError ? " (error)" : ""}`);
     hud.metaText.classList.toggle("ytll-ai-dub-active", dubMuteActive);
     hud.metaText.classList.toggle("ytll-ai-dub-error", hasError);
     renderCustomSubtitle();

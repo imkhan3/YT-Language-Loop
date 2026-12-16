@@ -4,9 +4,17 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
+function hudActions(root) {
+  const actions = root.children.find(child => child.className === "ytll-actions");
+  const popover = root.children.find(child => child.className === "ytll-mobile-popover");
+  const secondary = popover.children.find(child => child.className === "ytll-mobile-secondary");
+  return { children: [...actions.children, ...secondary.children] };
+}
+
 class PlayerElement {
   constructor() {
     this.children = [];
+    this._textContent = "";
     this.listeners = {};
     this.isConnected = false;
     this.parentElement = null;
@@ -31,6 +39,23 @@ class PlayerElement {
     child.parentElement = this;
     child.setConnected(this.isConnected);
     this.children.push(child);
+  }
+  insertBefore(child, reference) {
+    if (child.parentElement) child.parentElement.removeChild(child);
+    child.parentElement = this;
+    child.setConnected(this.isConnected);
+    const index = this.children.indexOf(reference);
+    this.children.splice(index < 0 ? this.children.length : index, 0, child);
+  }
+  get lastChild() { return this.children.at(-1); }
+  get textContent() { return this._textContent + this.children.map(child => child.textContent).join(""); }
+  set textContent(value) {
+    for (const child of this.children) {
+      child.parentElement = null;
+      child.setConnected(false);
+    }
+    this.children = [];
+    this._textContent = value;
   }
   removeChild(child) {
     const index = this.children.indexOf(child);
@@ -161,6 +186,12 @@ function createHarness(options = {}) {
     createElement(tag) {
       const element = options.player ? new PlayerElement() : {};
       if (tag === "textarea") element.select = () => { selectedTextarea = element; };
+      return element;
+    },
+    createElementNS(namespace, tag) {
+      const element = new PlayerElement();
+      element.tagName = tag;
+      element.namespaceURI = namespace;
       return element;
     },
     execCommand(command) {
@@ -552,17 +583,25 @@ test("HUD Copy copies the active bilingual cue on desktop and mobile without bub
     ]);
     h.hooks.setEnabled(true);
     const root = h.queryAll("#yt-lang-loop-hud")[0];
-    const actions = root.children.find(child => child.className === "ytll-actions");
+    const actions = hudActions(root);
     const copy = actions.children.find(child => child.title === "Copy current and previous bilingual subtitle");
+    const icon = copy.children[0];
+    assert.equal(icon.tagName, "svg");
     let bubbled = 0;
     root.addEventListener("click", () => { bubbled++; });
     await copy.dispatchBubbling("click");
     assert.deepEqual(h.copied, ["target\nsource"]);
     assert.equal(copy.textContent, "Copied!");
+    assert.equal(copy.children[0], icon);
+    assert.equal(copy.classList.contains("ytll-copy-ok"), true);
+    assert.equal(copy.classList.contains("ytll-copy-fail"), false);
+    assert.equal(copy["aria-label"], "Copied!");
     assert.equal(bubbled, 0);
     assert.equal(copy.className, undefined);
     h.runCopyTimers();
     assert.equal(copy.textContent, "Copy");
+    assert.equal(copy.classList.contains("ytll-copy-ok"), false);
+    assert.equal(copy["aria-label"], copy.title);
   }
 });
 
@@ -591,6 +630,8 @@ test("HUD Copy includes the previous cue and handles short gaps and empty text",
   h.video.currentTime = 5.501;
   await copy.dispatch("click");
   assert.equal(copy.textContent, "No sub");
+  assert.equal(copy.classList.contains("ytll-copy-fail"), true);
+  assert.equal(copy["aria-label"], "No sub");
   assert.equal(h.copied.length, 4);
   h.video.currentTime = -0.1;
   await copy.dispatch("click");
@@ -650,8 +691,13 @@ test("HUD Copy reports empty cues and uses a fallback when clipboard access fail
   h.setClipboardFallbackOk(false);
   await copy.dispatch("click");
   assert.equal(copy.textContent, "Copy failed");
+  assert.equal(copy.classList.contains("ytll-copy-ok"), false);
+  assert.equal(copy.classList.contains("ytll-copy-fail"), true);
+  assert.equal(copy["aria-label"], "Copy failed");
   h.runCopyTimers();
   assert.equal(copy.textContent, "Copy");
+  assert.equal(copy.classList.contains("ytll-copy-fail"), false);
+  assert.equal(copy["aria-label"], copy.title);
 });
 
 test("HUD Copy ignores stale clipboard completions after another click", async () => {
@@ -669,6 +715,13 @@ test("HUD Copy ignores stale clipboard completions after another click", async (
   finish();
   await pending;
   assert.equal(copy.textContent, "No sub");
+  assert.equal(copy.classList.contains("ytll-copy-fail"), true);
+  h.video.currentTime = 0;
+  const retry = copy.dispatch("click");
+  assert.equal(copy.classList.contains("ytll-copy-fail"), false);
+  finish();
+  await retry;
+  assert.equal(copy.classList.contains("ytll-copy-ok"), true);
   h.runCopyTimers();
   assert.equal(copy.textContent, "Copy");
 });
@@ -759,8 +812,8 @@ test("mobile Settings button opens settings and reports failures", async () => {
   h.hooks.setEnabled(true);
   h.hooks.ensureHudMounted();
   const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
-  const actions = root.children.find(child => child.className === "ytll-actions");
-  const button = actions.children.find(child => child.textContent === "Settings");
+  const actions = hudActions(root);
+  const button = actions.children.find(child => child.title === "Open full extension settings");
   assert.equal(button.className, "ytll-mobile-only");
   await button.dispatch("click");
   assert.deepEqual(plain(h.runtimeMessages), [{ type: "YTLL_OPEN_SETTINGS" }]);
@@ -833,7 +886,18 @@ test("mobile bubble toggles controls, leaves actions open, and resets on desktop
   h.hooks.ensureHudMounted();
   const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
   const tab = root.children[0];
-  const actions = root.children.find(child => child.className === "ytll-actions");
+  const actions = hudActions(root);
+  const more = actions.children.find(child => child.title === "More loop controls");
+  assert.deepEqual(root.children.find(child => child.className === "ytll-actions").children
+    .map(child => child.title || child.className), [
+    "Previous subtitle", "Previous subtitle segment", "Next subtitle segment",
+    "Copy current and previous bilingual subtitle",
+    "Increase current pass speed", "ytll-speed-readout", "Decrease current pass speed",
+    "More loop controls"
+  ]);
+  const popover = root.children.find(child => child.className === "ytll-mobile-popover");
+  assert.equal(popover.children[0].className, "ytll-info");
+  assert.equal(popover.children[1].children.length, 6);
   assert.equal(tab.textContent, "Loop");
   assert.equal(root.classList.contains("ytll-mobile-open"), false);
   assert.equal(tab["aria-expanded"], "false");
@@ -843,17 +907,30 @@ test("mobile bubble toggles controls, leaves actions open, and resets on desktop
   assert.equal(tab["aria-expanded"], "true");
   assert.equal(tab.title, "Close loop controls");
   assert.equal(tab["aria-label"], tab.title);
-  actions.children.find(child => child.textContent === "Spd +").dispatchBubbling("click");
+  actions.children.find(child => child.title === "Increase current pass speed").dispatchBubbling("click");
   assert.equal(root.classList.contains("ytll-mobile-open"), true);
+  more.dispatchBubbling("click");
+  assert.equal(root.classList.contains("ytll-mobile-more-open"), true);
+  assert.equal(more["aria-expanded"], "true");
+  more.dispatchBubbling("click");
+  assert.equal(root.classList.contains("ytll-mobile-more-open"), false);
+  more.dispatchBubbling("click");
   tab.dispatchBubbling("click");
   assert.equal(root.classList.contains("ytll-mobile-open"), false);
+  assert.equal(root.classList.contains("ytll-mobile-more-open"), false);
+  assert.equal(more["aria-expanded"], "false");
   assert.equal(tab["aria-expanded"], "false");
   assert.equal(tab["aria-label"], "Open loop controls");
   tab.dispatchBubbling("click");
+  more.dispatchBubbling("click");
   h.setMobile(false);
   h.hooks.ensureHudMounted();
   assert.equal(root.parentElement, h.player);
+  assert.equal(root.children.find(child => child.className === "ytll-actions").children
+    .some(child => child.title === "Previous pass"), true);
   assert.equal(root.classList.contains("ytll-mobile-open"), false);
+  assert.equal(root.classList.contains("ytll-mobile-more-open"), false);
+  assert.equal(more["aria-expanded"], "false");
   assert.equal(tab["aria-expanded"], "false");
   assert.equal(tab.title, "Open loop controls");
   assert.equal(tab["aria-label"], tab.title);
@@ -889,11 +966,15 @@ test("mobile bubble CSS hides closed controls and preserves the disabled HUD", (
   assert.match(bodyFor("#yt-lang-loop-hud.ytll-mobile-open .ytll-mobile-tab"), /opacity:\s*1\s*;/);
   assert.match(bodyFor("#yt-lang-loop-hud.ytll-hud-error .ytll-mobile-tab"), /opacity:\s*1\s*;/);
   const open = bodyFor("#yt-lang-loop-hud.ytll-mobile-open:not(.ytll-hidden)");
-  assert.match(open, /display:\s*grid\s*;/);
+  assert.match(open, /display:\s*flex\s*;/);
+  assert.match(open, /flex-direction:\s*column\s*;/);
+  assert.match(open, /max-height:\s*calc\(100vh - 16px\)/);
   assert.match(open, /transform:\s*translateY\(clamp\(/);
-  assert.match(open, /"info tab"\s*"actions actions"/);
   assert.match(css, /#yt-lang-loop-hud\.ytll-hidden\s*\{\s*display:\s*none\s*;/);
-  assert.match(bodyFor("#yt-lang-loop-hud.ytll-mobile-open .ytll-actions"), /grid-template-columns:\s*repeat\(2,/);
+  assert.match(bodyFor("#yt-lang-loop-hud.ytll-mobile-open .ytll-actions"), /overflow-y:\s*auto/);
+  assert.match(bodyFor("#yt-lang-loop-hud .ytll-mobile-secondary"), /grid-template-columns:\s*repeat\(2,/);
+  assert.match(bodyFor("#yt-lang-loop-hud.ytll-mobile-open.ytll-mobile-more-open .ytll-mobile-popover"),
+    /right:\s*calc\(100% \+ 8px\)/);
 });
 
 test("mobile Loop tab supports drag without swallowing later taps", () => {
@@ -1545,6 +1626,7 @@ test("mobile Loop tap unlocks the blocked cue and clears the error banner", asyn
   const alert = h.documentElement.children.find(child => child.id === "yt-lang-loop-alert");
   const tab = hud.children.find(child => child.className === "ytll-mobile-tab");
   assert.equal(tab.textContent, "Loop !");
+  assert.match(tab["aria-label"], /error/);
   assert.equal(alert.hidden, false);
   tab.dispatch("click");
   await new Promise(resolve => setImmediate(resolve));
@@ -1662,15 +1744,13 @@ test("HUD subtitle controls navigate cues, preserve passes within blocks, and ha
     h.hooks.ensureHudMounted();
     const root = (mobile ? h.documentElement : h.player).children
       .find(child => child.id === "yt-lang-loop-hud");
-    const actions = root.children.find(child => child.className === "ytll-actions");
-    const prev = actions.children.find(child => child.textContent === "◀ Sub");
-    const next = actions.children.find(child => child.textContent === "Sub ▶");
+    const actions = hudActions(root);
+    const prev = actions.children.find(child => child.title === "Previous subtitle");
     assert.equal(prev.title, "Previous subtitle");
     assert.equal(prev["aria-label"], prev.title);
-    assert.equal(next.title, "Next subtitle");
-    assert.equal(next["aria-label"], next.title);
-    assert.ok(actions.children.some(child => child.textContent === "◀ Pass"));
-    assert.ok(actions.children.some(child => child.textContent === "Pass ▶"));
+    assert.equal(actions.children.some(child => child.title === "Next subtitle"), false);
+    assert.ok(actions.children.some(child => child.title === "Previous pass"));
+    assert.ok(actions.children.some(child => child.title === "Next pass"));
     let bubbled = 0;
     root.addEventListener("click", () => { bubbled++; });
     const click = async button => {
@@ -1683,28 +1763,21 @@ test("HUD subtitle controls navigate cues, preserve passes within blocks, and ha
     };
 
     h.hooks.setPass(1);
-    await click(next); check(0, 1, 1);
-    await click(next); check(0, 1, 3);
+    h.video.currentTime = 4.5;
+    await click(prev); check(0, 1, 3);
     await click(prev); check(0, 1, 1);
-    await click(next); check(0, 1, 3);
-    await click(next); check(1, 0, 6);
+    h.hooks.setBlock(1);
+    h.video.currentTime = 6;
     await click(prev); check(0, 0, 3);
     await click(prev); check(0, 0, 1);
     await click(prev); check(0, 0, 1);
     h.video.currentTime = 1.5;
     await click(prev); check(0, 0, 1);
-    await click(next);
-    await click(next);
-    await click(next);
-    check(1, 0, 6);
-    h.video.currentTime = 6.5;
-    await click(next); check(1, 0, 6);
     assert.equal(bubbled, 0);
 
     h.hooks.seed("video1", []);
     await click(prev);
-    await click(next);
-    assert.equal(h.video.currentTime, 6);
+    assert.equal(h.video.currentTime, 1);
   }
 });
 
@@ -1716,8 +1789,8 @@ test("subtitle stepping finds the target block by cue index when cues overlap", 
   ], 1);
   h.hooks.ensureHudMounted();
   const root = h.player.children.find(child => child.id === "yt-lang-loop-hud");
-  const actions = root.children.find(child => child.className === "ytll-actions");
-  const prev = actions.children.find(child => child.textContent === "◀ Sub");
+  const actions = hudActions(root);
+  const prev = actions.children.find(child => child.title === "Previous subtitle");
   h.hooks.setBlock(1);
   h.hooks.setPass(1);
   h.video.currentTime = 3.5;
@@ -1739,17 +1812,29 @@ test("HUD segment controls navigate blocks and reset passes", async () => {
     h.hooks.ensureHudMounted();
     const root = (mobile ? h.documentElement : h.player).children
       .find(child => child.id === "yt-lang-loop-hud");
-    const actions = root.children.find(child => child.className === "ytll-actions");
-    const prev = actions.children.find(child => child.textContent === "◀ Seg");
-    const next = actions.children.find(child => child.textContent === "Seg ▶");
+    const actions = hudActions(root);
+    const prev = actions.children.find(child => child.title === "Previous subtitle segment");
+    const next = actions.children.find(child => child.title === "Next subtitle segment");
     assert.equal(prev.title, "Previous subtitle segment");
     assert.equal(prev["aria-label"], prev.title);
     assert.equal(next.title, "Next subtitle segment");
     assert.equal(next["aria-label"], next.title);
-    assert.deepEqual(actions.children.slice(0, 4).map(child => child.textContent),
-      ["◀ Seg", "Seg ▶", "◀ Sub", "Sub ▶"]);
-    assert.ok(actions.children.some(child => child.textContent === "◀ Pass"));
-    assert.ok(actions.children.some(child => child.textContent === "Pass ▶"));
+    for (const [title, label, iconAfter] of [
+      ["Previous subtitle segment", "Seg", false],
+      ["Next subtitle segment", "Seg", true],
+      ["Previous subtitle", "Sub", false],
+      ["Previous pass", "Pass", false],
+      ["Next pass", "Pass", true]
+    ]) {
+      const button = actions.children.find(child => child.title === title);
+      assert.equal(button.textContent, label);
+      assert.doesNotMatch(button.textContent, /[◀▶]/);
+      assert.equal(button.children[iconAfter ? 1 : 0].tagName, "svg");
+      assert.equal(button.children[iconAfter ? 0 : 1].className, "ytll-btn-label");
+    }
+    assert.equal(actions.children.some(child => child.title === "Next subtitle"), false);
+    assert.ok(actions.children.some(child => child.title === "Previous pass"));
+    assert.ok(actions.children.some(child => child.title === "Next pass"));
     let bubbled = 0;
     root.addEventListener("click", () => { bubbled++; });
     const click = async button => {
@@ -1786,12 +1871,10 @@ test("HUD pass controls navigate within and across blocks and clamp at both ends
     h.hooks.ensureHudMounted();
     const root = (mobile ? h.documentElement : h.player).children
       .find(child => child.id === "yt-lang-loop-hud");
-    const actions = root.children.find(child => child.className === "ytll-actions");
-    assert.deepEqual(actions.children.slice(0, 8).map(child => child.textContent),
-      ["◀ Seg", "Seg ▶", "◀ Sub", "Sub ▶", "◀ Pass", "Pass ▶", "− Spd", "Spd +"]);
+    const actions = hudActions(root);
     assert.equal(actions.children.some(child => /^(Pause|Resume) Loop$/.test(child.textContent)), false);
-    const prev = actions.children[4];
-    const next = actions.children[5];
+    const prev = actions.children.find(child => child.title === "Previous pass");
+    const next = actions.children.find(child => child.title === "Next pass");
     for (const [button, label] of [[prev, "Previous pass"], [next, "Next pass"]]) {
       assert.equal(button.title, label);
       assert.equal(button["aria-label"], label);
@@ -1832,7 +1915,7 @@ test("the HUD reports finished loops without a pause or resume control", () => {
     h.changeSettings(h.hooks.settingsSnapshot());
     const root = (mobile ? h.documentElement : h.player).children
       .find(child => child.id === "yt-lang-loop-hud");
-    const actions = root.children.find(child => child.className === "ytll-actions");
+    const actions = hudActions(root);
     assert.equal(h.hooks.statusText(), "Loop Finished (1.00x)");
     assert.equal(actions.children.some(child => /^(Pause|Resume) Loop$/.test(child.textContent)), false);
   }
@@ -1843,9 +1926,9 @@ test("mobile speed controls adjust only the current pass, persist, and avoid rea
   h.hooks.seed("video1", [{ start: 1, end: 3, sourceText: "one", targetText: "one" }]);
   h.hooks.ensureHudMounted();
   const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
-  const actions = root.children.find(child => child.className === "ytll-actions");
-  const dec = actions.children.find(child => child.textContent === "− Spd");
-  const inc = actions.children.find(child => child.textContent === "Spd +");
+  const actions = hudActions(root);
+  const dec = actions.children.find(child => child.title === "Decrease current pass speed");
+  const inc = actions.children.find(child => child.title === "Increase current pass speed");
   for (const [button, label] of [[dec, "Decrease current pass speed"], [inc, "Increase current pass speed"]]) {
     assert.equal(button.className, "ytll-mobile-only");
     assert.equal(button.title, label);
@@ -1859,7 +1942,11 @@ test("mobile speed controls adjust only the current pass, persist, and avoid rea
   h.hooks.setPass(1);
   h.hooks.setPlaybacks([{ audio: "source", subtitles: "off", speed: 0.9 },
     { audio: "target", subtitles: "target", speed: 0.75 }]);
+  h.changeSettings(h.hooks.settingsSnapshot());
+  const readout = actions.children.find(child => child.className === "ytll-speed-readout");
+  assert.equal(readout.textContent, "0.75x");
   inc.dispatchBubbling("click");
+  assert.equal(readout.textContent, "0.80x");
   assert.equal(h.storageWrites.at(-1).settings.playbacks[1].speed, 0.8);
   assert.equal(h.storageWrites.at(-1).settings.playbacks[0].speed, 0.9);
   assert.equal(h.video.playbackRate, 0.8);
@@ -1895,6 +1982,22 @@ test("mobile speed controls adjust only the current pass, persist, and avoid rea
   assert.equal(h.storageWrites.at(-1).settings.playbacks[0].speed, 1.1);
 });
 
+test("mobile speed readout follows pass navigation", async () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "one", targetText: "one" }]);
+  h.hooks.setPlaybacks([{ audio: "source", subtitles: "off", speed: 0.9 },
+    { audio: "target", subtitles: "target", speed: 0.75 }]);
+  h.hooks.setEnabled(true);
+  h.changeSettings(h.hooks.settingsSnapshot());
+  const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
+  const actions = hudActions(root);
+  const readout = actions.children.find(child => child.className === "ytll-speed-readout");
+  assert.equal(readout.textContent, "0.90x");
+  actions.children.find(child => child.title === "Next pass").dispatchBubbling("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(readout.textContent, "0.75x");
+});
+
 test("mobile speed changes recalculate a playing dub without interrupting it", async () => {
   const h = createHarness({ player: true, mobile: true });
   h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "one", targetText: "one" }]);
@@ -1909,8 +2012,8 @@ test("mobile speed changes recalculate a playing dub without interrupting it", a
   const audio = h.audios[0];
   assert.equal(audio.paused, false);
   const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
-  const actions = root.children.find(child => child.className === "ytll-actions");
-  const inc = actions.children.find(child => child.textContent === "Spd +");
+  const actions = hudActions(root);
+  const inc = actions.children.find(child => child.title === "Increase current pass speed");
   inc.dispatchBubbling("click");
   assert.equal(h.video.playbackRate, 1.05);
   assert.equal(audio.playbackRate, 1.05 * 1.45);
@@ -1949,12 +2052,13 @@ test("mobile language swap flips passes and reparses manual SRT without duplicat
     h.hooks.setEnabled(true);
     h.hooks.ensureHudMounted();
     const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
-    const actions = root.children.find(child => child.className === "ytll-actions");
+    const actions = hudActions(root);
     const button = actions.children.find(child => child.title === "Swap target and source languages");
+    const icon = button.children[0];
+    assert.equal(icon.tagName, "svg");
     assert.equal(button.className, "ytll-mobile-only");
     assert.equal(button["aria-label"], button.title);
-    assert.equal(actions.children.at(-2), button);
-    assert.equal(button.textContent, "⇄ EN→AR");
+    assert.equal(button.textContent, "EN→AR");
     let bubbled = 0;
     root.addEventListener("click", () => { bubbled++; });
     button.dispatchBubbling("click");
@@ -1967,7 +2071,8 @@ test("mobile language swap flips passes and reparses manual SRT without duplicat
       { audio: "target", subtitles: "both", speed: 3.5 },
       { audio: "source", subtitles: "off", speed: 1 }
     ]);
-    assert.equal(button.textContent, "⇄ AR→EN");
+    assert.equal(button.textContent, "AR→EN");
+    assert.equal(button.children[0], icon);
     assert.equal(h.hooks.currentCues()[0].sourceText, "مرحبا");
     assert.equal(h.hooks.currentCues()[0].targetText, "Hello");
     assert.equal(bubbled, 0);
@@ -1975,7 +2080,7 @@ test("mobile language swap flips passes and reparses manual SRT without duplicat
     h.changeSettings(saved);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(h.pageRequests.filter(request => request.action === "APPLY_PASS").length, count);
-    assert.equal(button.textContent, "⇄ AR→EN");
+    assert.equal(button.textContent, "AR→EN");
   }
 });
 
@@ -1988,7 +2093,7 @@ test("mobile language swap reloads non-SRT captions with the swapped source desp
   h.setFetchCaptions(async () => ({ ok: true, raw }));
   h.hooks.ensureHudMounted();
   const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
-  const button = root.children.find(child => child.className === "ytll-actions").children
+  const button = hudActions(root).children
     .find(child => child.title === "Swap target and source languages");
   button.dispatchBubbling("click");
   await new Promise(resolve => setImmediate(resolve));
@@ -1996,7 +2101,7 @@ test("mobile language swap reloads non-SRT captions with the swapped source desp
   assert.equal(h.hooks.currentCues()[0].sourceText, "مرحبا");
   assert.equal(h.hooks.settingsSnapshot().sourceLang, "ar");
   assert.equal(h.hooks.settingsSnapshot().targetLang, "en");
-  assert.equal(button.textContent, "⇄ AR→EN");
+  assert.equal(button.textContent, "AR→EN");
   const generated = h.pageRequests.find(request => request.action === "GENERATE_BILINGUAL_SRT");
   assert.equal(generated.payload.sourceLang, "ar");
   assert.equal(generated.payload.targetLang, "en");
@@ -2013,11 +2118,11 @@ test("language swap reports save failures and restores the previous direction", 
   h.hooks.setEnabled(true);
   h.setStorageError(new Error("Storage unavailable"));
   const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
-  const button = root.children.find(child => child.className === "ytll-actions").children
+  const button = hudActions(root).children
     .find(child => child.title === "Swap target and source languages");
   button.dispatchBubbling("click");
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(button.textContent, "⇄ EN→AR");
+  assert.equal(button.textContent, "EN→AR");
   assert.equal(h.hooks.settingsSnapshot().sourceLang, "en");
   assert.equal(h.hooks.settingsSnapshot().targetLang, "ar");
   assert.equal(h.hooks.currentCues()[0].sourceText, "Hello");
@@ -2033,14 +2138,14 @@ test("language swap ignores repeated clicks while saving", async () => {
   h.setStorageWriteWait(value => value.settings
     ? new Promise(resolve => { finishSave = resolve; }) : Promise.resolve());
   const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
-  const button = root.children.find(child => child.className === "ytll-actions").children
+  const button = hudActions(root).children
     .find(child => child.title === "Swap target and source languages");
   button.dispatchBubbling("click");
   button.dispatchBubbling("click");
   assert.equal(h.storageWrites.filter(write => write.settings).length, 1);
   finishSave();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(button.textContent, "⇄ AR→EN");
+  assert.equal(button.textContent, "AR→EN");
   assert.equal(button.disabled, false);
   assert.equal(h.hooks.currentCues()[0].sourceText, "مرحبا");
 });
@@ -2054,13 +2159,13 @@ test("a failed swap restarts an interrupted caption load in the original languag
   const raw = JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 2000, segs: [{ utf8: "Hello" }] }] });
   h.setFetchCaptions(async () => ({ ok: true, raw }));
   const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
-  const button = root.children.find(child => child.className === "ytll-actions").children
+  const button = hudActions(root).children
     .find(child => child.title === "Swap target and source languages");
   button.dispatchBubbling("click");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(h.pageRequests.find(request => request.action === "FETCH_SOURCE_EVENTS").payload.langCode, "en");
   assert.equal(h.hooks.currentCues()[0].sourceText, "Hello");
-  assert.equal(button.textContent, "⇄ EN→AR");
+  assert.equal(button.textContent, "EN→AR");
   assert.match((await h.message({ type: "YTLL_GET_TRANSCRIPT" })).dubError, /Storage unavailable/);
 });
 
@@ -2068,10 +2173,10 @@ test("an external language change updates the mobile swap label even when disabl
   const h = createHarness({ player: true, mobile: true });
   h.hooks.seed("video1", []);
   const root = h.documentElement.children.find(child => child.id === "yt-lang-loop-hud");
-  const button = root.children.find(child => child.className === "ytll-actions").children
+  const button = hudActions(root).children
     .find(child => child.title === "Swap target and source languages");
   h.changeSettings({ ...h.hooks.settingsSnapshot(), sourceLang: "fr", targetLang: "en" });
-  assert.equal(button.textContent, "⇄ FR→EN");
+  assert.equal(button.textContent, "FR→EN");
 });
 
 test("publishes loaded SRT cues and generated translations", async () => {

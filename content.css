@@ -122,6 +122,7 @@
 }
 
 .ytll-actions button,
+.ytll-mobile-secondary button,
 #yt-lang-loop-hud .ytll-minimize-btn {
   background: rgba(255, 255, 255, 0.14);
   color: #ffffff;
@@ -135,8 +136,44 @@
 }
 
 .ytll-actions button:hover,
+.ytll-mobile-secondary button:hover,
 #yt-lang-loop-hud .ytll-minimize-btn:hover {
   background: rgba(255, 255, 255, 0.26);
+}
+
+.ytll-actions button,
+.ytll-mobile-secondary button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.ytll-actions button[hidden],
+.ytll-mobile-secondary button[hidden] {
+  display: none;
+}
+
+.ytll-actions button svg,
+.ytll-mobile-secondary button svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+#yt-lang-loop-hud .ytll-actions button.ytll-copy-ok {
+  background: rgba(18, 128, 92, 0.9);
+  border-color: #8ee6c5;
+}
+
+#yt-lang-loop-hud .ytll-actions button.ytll-copy-fail {
+  background: rgba(180, 35, 24, 0.9);
+  border-color: #ffb1a8;
+}
+
+#yt-lang-loop-hud .ytll-speed-readout,
+#yt-lang-loop-hud .ytll-mobile-popover {
+  display: none;
 }
 
 #yt-lang-loop-hud .ytll-minimize-btn {
@@ -190,21 +227,18 @@
 
   #yt-lang-loop-hud.ytll-mobile-open:not(.ytll-hidden) {
     right: 8px;
-    width: min(340px, calc(100vw - 16px));
+    width: auto;
     max-width: calc(100vw - 16px);
-    max-height: 75vh;
-    overflow-y: auto;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 46px;
-    grid-template-areas:
-      "info tab"
-      "actions actions";
-    align-items: start;
-    gap: 6px 8px;
-    padding: 8px;
+    max-height: calc(100vh - 16px);
+    overflow: visible;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
     border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 12px;
-    background: rgba(15, 18, 24, 0.92);
+    border-radius: 14px;
+    background: rgba(15, 18, 24, 0.88);
     backdrop-filter: blur(6px);
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
     transform: translateY(clamp(
@@ -223,7 +257,7 @@
   }
 
   #yt-lang-loop-hud.ytll-mobile-open.ytll-minimized .ytll-actions {
-    display: grid;
+    display: flex;
   }
 
   #yt-lang-loop-hud.ytll-mobile-open.ytll-minimized .ytll-status {
@@ -248,8 +282,6 @@
   }
 
   #yt-lang-loop-hud .ytll-mobile-tab {
-    grid-area: tab;
-    justify-self: end;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -257,6 +289,7 @@
     width: 46px;
     height: 46px;
     min-width: 46px;
+    flex: none;
     padding: 0;
     border: 1px solid rgba(255, 255, 255, 0.32);
     border-radius: 50%;
@@ -301,9 +334,26 @@
     max-width: calc(100vw - 64px);
   }
 
+  #yt-lang-loop-hud.ytll-mobile-open.ytll-mobile-more-open .ytll-mobile-popover {
+    position: absolute;
+    right: calc(100% + 8px);
+    top: 0;
+    box-sizing: border-box;
+    width: min(260px, calc(100vw - 78px));
+    max-height: min(75vh, 100%);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 12px;
+    background: rgba(15, 18, 24, 0.95);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  }
+
   #yt-lang-loop-hud.ytll-mobile-open .ytll-info {
     display: flex;
-    grid-area: info;
     min-width: 0;
   }
 
@@ -312,19 +362,70 @@
   }
 
   #yt-lang-loop-hud.ytll-mobile-open .ytll-actions {
-    grid-area: actions;
+    display: flex;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    min-height: 0;
+    max-height: calc(100vh - 84px);
+    overflow-y: auto;
+    scrollbar-width: none;
+    gap: 4px;
+  }
+
+  #yt-lang-loop-hud.ytll-mobile-open .ytll-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  #yt-lang-loop-hud .ytll-mobile-secondary {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 5px;
   }
 
   #yt-lang-loop-hud .ytll-actions button {
+    box-sizing: border-box;
+    flex: none;
+    width: 48px;
+    min-width: 48px;
+    min-height: 44px;
+    padding: 8px;
+    touch-action: manipulation;
+  }
+
+  #yt-lang-loop-hud .ytll-actions button svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  #yt-lang-loop-hud .ytll-actions .ytll-btn-label {
+    display: none;
+  }
+
+  #yt-lang-loop-hud .ytll-speed-readout {
+    display: block;
+    font-size: 11px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+    text-align: center;
+  }
+
+  #yt-lang-loop-hud .ytll-mobile-secondary button {
     min-width: 0;
-    min-height: 34px;
-    padding: 6px 4px;
+    min-height: 44px;
+    padding: 8px 6px;
     font-size: 11px;
     white-space: normal;
     touch-action: manipulation;
+  }
+
+  #yt-lang-loop-hud .ytll-mobile-secondary button svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  #yt-lang-loop-hud .ytll-mobile-secondary button[hidden] {
+    display: none;
   }
 }
 
