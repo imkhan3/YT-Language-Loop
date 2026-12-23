@@ -116,6 +116,7 @@ function createHarness(options = {}) {
   let fetchHumanCaptions = async () => ({ ok: false, reason: 'No human target caption track found.' });
   const timers = new Map();
   let timerId = 0;
+  let intervalCallback;
   let cachedVideo;
   let windowMessageListener;
   let stored = {};
@@ -287,8 +288,8 @@ function createHarness(options = {}) {
       return id;
     },
     clearTimeout(id) { timers.delete(id); copyTimers.delete(id); },
-    setInterval() { return 1; },
-    clearInterval() {}
+    setInterval(callback) { intervalCallback = callback; return 1; },
+    clearInterval() { intervalCallback = null; }
   };
   const source = fs.readFileSync(path.join(__dirname, "..", "content.js"), "utf8")
     .replace(/\}\)\(\);\s*$/, `
@@ -403,6 +404,7 @@ function createHarness(options = {}) {
     window,
     player,
     documentElement,
+    runTicker() { assert.ok(intervalCallback); intervalCallback(); },
     createElement() { return new PlayerElement(); },
     queryAll(selector) { return document.querySelectorAll(selector); },
     setMobile(value) { mobile = value; },
@@ -573,6 +575,65 @@ test("subtitle overlay sets direction on both lines", () => {
   h.hooks.renderCustomSubtitle();
   assert.equal(source.dir, "ltr");
   assert.equal(target.dir, "rtl");
+});
+
+test("pass progress follows the ticker and immediately updates after changing block size", () => {
+  const h = createHarness({ player: true });
+  const cues = Array.from({ length: 5 }, (_, i) => ({
+    start: i * 2, end: (i + 1) * 2, sourceText: `source ${i}`, targetText: `target ${i}`
+  }));
+  h.hooks.seed("video1", cues);
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), enabled: true });
+  const root = h.queryAll("#yt-lang-loop-hud")[0];
+  const track = root.children.find(child => child.className === "ytll-pass-progress");
+  assert.ok(track);
+  assert.equal(track.hidden, false);
+  const fill = track.children[0];
+  assert.equal(fill.className, "ytll-pass-progress-fill");
+  assert.equal(fill.style.width, "0%");
+  assert.equal(track.children.length - 1, 4);
+
+  h.video.currentTime = 1;
+  h.runTicker();
+  assert.equal(fill.style.width, "10%");
+  assert.equal(root.style["--ytll-pass-progress"], "10%");
+
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), subtitlesPerLoop: 2 });
+  assert.equal(fill.style.width, "25.2%");
+  assert.equal(root.style["--ytll-pass-progress"], "25.2%");
+  assert.equal(track.children.length - 1, 1);
+  assert.equal(track.children[1].style.left, "50.25%");
+
+  cues[1].start = 2.5;
+  h.runTicker();
+  assert.equal(track.children[1].style.left, "62.81%");
+
+  h.hooks.disableLoop();
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), subtitleScale: 1.1 });
+  assert.equal(track.hidden, true);
+  assert.equal(fill.style.width, "0%");
+
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), enabled: false });
+  assert.equal(track.hidden, true);
+  assert.equal(fill.style.width, "0%");
+  assert.equal(root.style["--ytll-pass-progress"], "0%");
+});
+
+test("pass progress uses the playable video end and clamps outside the block", () => {
+  const h = createHarness({ player: true, mobile: true });
+  h.hooks.seed("video1", [{ start: 0, end: 10, sourceText: "hello", targetText: "مرحبا" }]);
+  h.video.duration = 8;
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), enabled: true });
+  const root = h.queryAll("#yt-lang-loop-hud")[0];
+  const track = root.children.find(child => child.className === "ytll-pass-progress");
+
+  h.video.currentTime = 3.775;
+  h.runTicker();
+  assert.equal(track.children[0].style.width, "50%");
+  assert.equal(root.style["--ytll-pass-progress"], "50%");
+  h.video.currentTime = 9;
+  h.runTicker();
+  assert.equal(track.children[0].style.width, "100%");
 });
 
 test("HUD Copy copies the active bilingual cue on desktop and mobile without bubbling", async () => {

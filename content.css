@@ -204,6 +204,46 @@
   display: none;
 }
 
+#yt-lang-loop-hud {
+  padding-bottom: 10px;
+}
+
+#yt-lang-loop-hud.ytll-minimized {
+  padding-bottom: 9px;
+}
+
+#yt-lang-loop-hud .ytll-pass-progress {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 3px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+#yt-lang-loop-hud .ytll-pass-progress[hidden] {
+  display: none;
+}
+
+#yt-lang-loop-hud .ytll-pass-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: #4ea1ff;
+  transition: width 0.08s linear;
+}
+
+#yt-lang-loop-hud .ytll-pass-progress-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(15, 18, 24, 0.75);
+}
+
 @media (max-width: 700px), (max-height: 500px) and (pointer: coarse) {
   #yt-lang-loop-hud {
     position: fixed;
@@ -426,6 +466,26 @@
 
   #yt-lang-loop-hud .ytll-mobile-secondary button[hidden] {
     display: none;
+  }
+
+  #yt-lang-loop-hud:not(.ytll-mobile-open) .ytll-pass-progress {
+    display: none;
+  }
+
+  #yt-lang-loop-hud.ytll-mobile-open:not(.ytll-hidden) {
+    padding-bottom: 10px;
+  }
+
+  #yt-lang-loop-hud:not(.ytll-mobile-open) .ytll-mobile-tab {
+    background:
+      radial-gradient(circle, rgba(0, 96, 223, 0.94) 64%, transparent 66%),
+      conic-gradient(#8ee6c5 var(--ytll-pass-progress, 0%), rgba(255, 255, 255, 0.25) 0);
+  }
+
+  #yt-lang-loop-hud.ytll-hud-error:not(.ytll-mobile-open) .ytll-mobile-tab {
+    background:
+      radial-gradient(circle, #b42318 64%, transparent 66%),
+      conic-gradient(#8ee6c5 var(--ytll-pass-progress, 0%), rgba(255, 255, 255, 0.25) 0);
   }
 }
 

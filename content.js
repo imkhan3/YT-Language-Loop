@@ -188,7 +188,10 @@
     settingsBtn: null,
     subtitleOverlay: null,
     subtitleTargetLine: null,
-    subtitleSourceLine: null
+    subtitleSourceLine: null,
+    progressTrack: null,
+    progressFill: null,
+    progressTicksSignature: ""
   };
 
   // Inject page-context bridge script ASAP (at document_start)
@@ -1281,6 +1284,52 @@
       end = Math.min(end, safeEnd);
     }
     return end;
+  }
+
+  function updatePassProgress(video = getVideoElement()) {
+    if (!hud.progressTrack || !hud.progressFill) return;
+    const block = blocks[currentBlockIdx];
+    const visible = Boolean(settings.enabled && loopActive && block);
+    hud.progressTrack.hidden = !visible;
+    if (!visible) {
+      hud.progressFill.style.width = "0%";
+      hud.root?.style?.setProperty?.("--ytll-pass-progress", "0%");
+      hud.progressTicksSignature = "";
+      return;
+    }
+
+    const blockEnd = getEffectiveBlockEnd(block, video);
+    const span = blockEnd - block.start;
+    const nowTime = video ? video.currentTime : block.start;
+    const ratio = span > 0 ? clampNumber((nowTime - block.start) / span, 0, 1, 0) : 0;
+    const pctText = `${Math.round(ratio * 500) / 5}%`;
+    if (hud.progressFill.style.width !== pctText) {
+      hud.progressFill.style.width = pctText;
+      hud.root?.style?.setProperty?.("--ytll-pass-progress", pctText);
+    }
+
+    const tickStarts = cues.slice(block.subStartNum, block.subEndNum).map(cue => cue?.start);
+    const signature = JSON.stringify([currentVideoId, currentBlockIdx, block.start, blockEnd, tickStarts]);
+    if (signature === hud.progressTicksSignature) return;
+    hud.progressTicksSignature = signature;
+    const ticks = [];
+    if (span > 0) {
+      for (const start of tickStarts) {
+        const leftPct = clampNumber((start - block.start) / span, 0, 1, 0) * 100;
+        if (leftPct <= 1 || leftPct >= 99) continue;
+        const tick = document.createElement("span");
+        tick.className = "ytll-pass-progress-tick";
+        tick.style.left = `${leftPct.toFixed(2)}%`;
+        ticks.push(tick);
+      }
+    }
+    if (typeof hud.progressTrack.replaceChildren === "function") {
+      hud.progressTrack.replaceChildren(hud.progressFill, ...ticks);
+    } else {
+      hud.progressTrack.textContent = "";
+      hud.progressTrack.appendChild(hud.progressFill);
+      ticks.forEach(tick => hud.progressTrack.appendChild(tick));
+    }
   }
 
   function getDesiredVideoPlaybackRate(nowTime) {
@@ -3978,6 +4027,15 @@
     root.appendChild(minimizeBtn);
     root.appendChild(fileInput);
 
+    const progressTrack = document.createElement("div");
+    progressTrack.className = "ytll-pass-progress";
+    progressTrack.hidden = true;
+    progressTrack.setAttribute("aria-hidden", "true");
+    const progressFill = document.createElement("div");
+    progressFill.className = "ytll-pass-progress-fill";
+    progressTrack.appendChild(progressFill);
+    root.appendChild(progressTrack);
+
     const subtitleOverlay = document.createElement("div");
     subtitleOverlay.id = "yt-lang-loop-subtitle";
     subtitleOverlay.hidden = true;
@@ -4051,7 +4109,10 @@
       settingsBtn,
       subtitleOverlay,
       subtitleTargetLine,
-      subtitleSourceLine
+      subtitleSourceLine,
+      progressTrack,
+      progressFill,
+      progressTicksSignature: ""
     };
     arrangeHudForLayout(mobileLayout);
     hud.mobileLayout = mobileLayout;
@@ -4086,6 +4147,7 @@
     hud.metaText.classList.toggle("ytll-ai-dub-active", dubMuteActive);
     hud.metaText.classList.toggle("ytll-ai-dub-error", hasError);
     renderCustomSubtitle();
+    updatePassProgress();
 
     if (!settings.enabled) {
       hud.root.classList.add("ytll-hidden");
@@ -4229,6 +4291,7 @@
       const video = getVideoElement();
       if (video) attachVideoListeners();
       renderCustomSubtitle();
+      updatePassProgress(video);
       if (!video) {
         lastTickTime = null;
         return;
