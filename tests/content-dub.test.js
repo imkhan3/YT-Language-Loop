@@ -1023,6 +1023,66 @@ test("prefetch policy respects configured target passes, credentials, and native
   assert.equal(h.hooks.shouldPrefetchAiDub(), false);
 });
 
+test("simple auto mode overrides native dubbing and restores it in natural or off mode", async () => {
+  const h = createHarness();
+  const cues = [{ start: 0, end: 1, sourceText: "source", targetText: "target" }];
+  const simple = { dubMode: "auto", translationLevel: "simple", azureKey: "key" };
+  h.hooks.setup({ playbacks: passes }, simple, cues);
+  h.hooks.setManualSrt(true);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.setPageHandler(async () => ({
+    audioRes: { ok: true }, subRes: { ok: true },
+    caps: { audioTrackCount: 2, hasTargetAudio: true }
+  }));
+  assert.equal(h.hooks.shouldPrefetchAiDub(), true);
+  assert.equal(h.sent.some(message => message.action === "GET_CAPABILITIES"), false);
+  await h.hooks.applyPassSettings(0);
+  h.hooks.setPass(1);
+  await h.hooks.applyPassSettings(1);
+  assert.equal(h.hooks.shouldPrefetchAiDub(), true);
+  assert.equal(h.hooks.shouldUseAiDub(), true);
+  assert.equal(h.sent.filter(message => message.action === "APPLY_PASS").at(-1).payload.audioLang, "en");
+  assert.equal(h.video.muted, true);
+
+  h.changeTts({ ...simple, translationLevel: "natural" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.shouldPrefetchAiDub(), false);
+  assert.equal(h.hooks.shouldUseAiDub(), false);
+  assert.equal(h.sent.filter(message => message.action === "APPLY_PASS").at(-1).payload.audioLang, "ar");
+  assert.equal(h.video.muted, false);
+
+  h.changeTts(simple);
+  assert.equal(h.hooks.shouldUseAiDub(), true);
+  assert.equal(h.video.muted, true);
+  h.changeTts({ ...simple, dubMode: "off" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.shouldPrefetchAiDub(), false);
+  assert.equal(h.hooks.shouldUseAiDub(), false);
+  assert.equal(h.sent.filter(message => message.action === "APPLY_PASS").at(-1).payload.audioLang, "ar");
+  assert.equal(h.video.muted, false);
+});
+
+test("simple auto mode starts AI dubbing without waiting for capabilities but still requires credentials", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: passes }, { dubMode: "auto", translationLevel: "simple", azureKey: "key" }, []);
+  h.hooks.setPass(1);
+  let finish;
+  h.setPageHandler(() => new Promise(resolve => { finish = resolve; }));
+  assert.equal(h.hooks.shouldPrefetchAiDub(), true);
+  assert.equal(h.hooks.shouldUseAiDub(), true);
+  const pending = h.hooks.applyPassSettings(1);
+  const request = h.sent.find(message => message.action === "APPLY_PASS");
+  assert.equal(request.payload.audioLang, "en");
+  assert.equal(request.payload.unmutePlayer, false);
+  assert.equal(h.sent.some(message => message.action === "GET_CAPABILITIES"), false);
+  finish({ audioRes: { ok: true }, subRes: { ok: true }, caps: { audioTrackCount: 2, hasTargetAudio: true } });
+  await pending;
+  assert.equal(h.video.muted, true);
+  h.changeTts({ dubMode: "auto", translationLevel: "simple", azureKey: "" });
+  assert.equal(h.hooks.shouldPrefetchAiDub(), false);
+  assert.equal(h.hooks.shouldUseAiDub(), false);
+});
+
 test("prefetch ignores disabled target-audio passes and resumes when one is enabled", () => {
   const h = createHarness();
   h.hooks.setup({ playbacks: structuredClone(passes) }, { dubMode: "force", azureKey: "key" },

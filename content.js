@@ -1329,6 +1329,11 @@
     stopDubPlayback(resumeAfterWait);
   }
 
+  function shouldOverrideNativeDub() {
+    return ttsSettings.dubMode === "force" ||
+      (ttsSettings.dubMode === "auto" && ttsSettings.translationLevel === "simple");
+  }
+
   function isAiDubCandidate(passResult = currentPassResult) {
     const cfg = getPassConfig(currentPassIdx);
     if (
@@ -1342,7 +1347,7 @@
     const caps = resolvedAiCapabilities();
     const noNativeTargetAudio = Boolean(caps) &&
       !(caps.audioTrackCount > 1 && caps.hasTargetAudio);
-    return ttsSettings.dubMode === "force" || noNativeTargetAudio;
+    return shouldOverrideNativeDub() || noNativeTargetAudio;
   }
 
   function shouldUseAiDub(passResult = currentPassResult) {
@@ -1444,7 +1449,7 @@
       getPassConfig(passIdx).audioMode === "target" &&
       ttsSettings.dubMode !== "off" &&
       ttsSettings.azureKey.trim() &&
-      (ttsSettings.dubMode === "force" ||
+      (shouldOverrideNativeDub() ||
         (caps && !(caps.audioTrackCount > 1 && caps.hasTargetAudio)))
     );
   }
@@ -1497,7 +1502,7 @@
   }
 
   function aiWorkAllowed() {
-    if (ttsSettings.dubMode === "force") return true;
+    if (shouldOverrideNativeDub()) return true;
     const caps = resolvedAiCapabilities();
     if (!caps) {
       requestAiCapabilities();
@@ -2833,6 +2838,7 @@
       cfg.audioMode === "target" &&
       ttsSettings.dubMode !== "off" &&
       Boolean(String(ttsSettings.azureKey || "").trim()) &&
+      !shouldOverrideNativeDub() &&
       !caps;
     const unmutePlayer = !aiDubAudio && !pendingAiDubCheck &&
       !(userMutedOverride ?? videoMutedBeforeDub);
