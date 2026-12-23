@@ -743,6 +743,27 @@ test("external playback changes refresh rows and survive a later settings save",
   assert.equal(h.stored.settings.playbacks[1].speed, 4);
 });
 
+test("popup preserves disabled passes and keeps one enabled when reducing the pass count", async () => {
+  const playbacks = [
+    { audio: "source", subtitles: "both", speed: 0.9, enabled: false },
+    { audio: "target", subtitles: "off", speed: 1.25 }
+  ];
+  const h = createHarness({ settings: { numPlaybacks: 2, playbacks } }, true);
+  await h.hooks.init();
+  assert.ok(descendantText(h.element("playback-list")).includes("Playback 1 (Disabled)"));
+  h.element("subtitlesPerLoop").value = "4";
+  await h.element("subtitlesPerLoop").dispatch("change");
+  assert.deepEqual(h.stored.settings.playbacks, playbacks);
+
+  h.changeStoredSettings({ ...h.stored.settings, playbacks: [
+    playbacks[0], { ...playbacks[1], speed: 1.5 }
+  ] });
+  assert.ok(descendantText(h.element("playback-list")).includes("Playback 1 (Disabled)"));
+  h.element("numPlaybacks").value = "1";
+  await h.element("numPlaybacks").dispatch("change");
+  assert.deepEqual(h.stored.settings.playbacks[0], { audio: "source", subtitles: "both", speed: 0.9 });
+});
+
 test("external language swaps update an open popup's languages, voice, labels and later saves", async () => {
   const h = createHarness({
     settings: { targetLang: "ar", sourceLang: "en", numPlaybacks: 1, playbacks: [

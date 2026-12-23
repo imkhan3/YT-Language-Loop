@@ -189,6 +189,8 @@
     subtitleOverlay: null,
     subtitleTargetLine: null,
     subtitleSourceLine: null,
+    passesBar: null,
+    passesSignature: "",
     progressTrack: null,
     progressFill: null,
     progressTicksSignature: ""
@@ -719,7 +721,7 @@
             blocks = buildBlocks(cues, settings.subtitlesPerLoop || 5);
             currentBlockIdx = findBlockIndexForTime(getVideoElement()?.currentTime || 0);
           }
-          currentPassIdx = Math.min(currentPassIdx, (settings.numPlaybacks || 1) - 1);
+          if (!isPassEnabled(currentPassIdx)) currentPassIdx = getFirstEnabledPassIdx();
           notifyTranscriptUpdated();
           if (settings.enabled && loopActive && blocks.length > 0) {
             await applyPassSettings(currentPassIdx);
@@ -959,6 +961,94 @@
       subLang,
       speed: computePassSpeed(passIdx)
     };
+  }
+
+  function getTotalPassCount() {
+    return Math.max(1, settings.numPlaybacks || 1);
+  }
+
+  function getEnabledPassIndices() {
+    const enabled = [];
+    for (let i = 0; i < getTotalPassCount(); i++) {
+      if (settings.playbacks?.[i]?.enabled !== false) enabled.push(i);
+    }
+    return enabled.length ? enabled : [0];
+  }
+
+  function isPassEnabled(passIdx) {
+    return getEnabledPassIndices().includes(passIdx);
+  }
+
+  function getFirstEnabledPassIdx() {
+    return getEnabledPassIndices()[0];
+  }
+
+  function getLastEnabledPassIdx() {
+    const enabled = getEnabledPassIndices();
+    return enabled[enabled.length - 1];
+  }
+
+  function getNextEnabledPassIdx(passIdx) {
+    return getEnabledPassIndices().find(index => index > passIdx) ?? -1;
+  }
+
+  function getPrevEnabledPassIdx(passIdx) {
+    const enabled = getEnabledPassIndices();
+    for (let i = enabled.length - 1; i >= 0; i--) {
+      if (enabled[i] < passIdx) return enabled[i];
+    }
+    return -1;
+  }
+
+  function hasEnabledTargetPass() {
+    return getEnabledPassIndices().some(index => getPassConfig(index).audioMode === "target");
+  }
+
+  function discardUnneededDubPrefetch() {
+    if (hasEnabledTargetPass()) return;
+    dubPrefetchQueue = [];
+    dubDesiredCueKeys.clear();
+  }
+
+  function togglePassEnabled(passIdx, enabled) {
+    if (!Number.isInteger(passIdx) || passIdx < 0 || passIdx >= getTotalPassCount()) return;
+    const currentlyEnabled = getEnabledPassIndices();
+    if (!enabled && currentlyEnabled.length === 1 && currentlyEnabled[0] === passIdx) {
+      hud.passesSignature = "";
+      renderPassToggles();
+      return;
+    }
+    if (!Array.isArray(settings.playbacks)) settings.playbacks = [];
+    while (settings.playbacks.length <= passIdx) {
+      const index = settings.playbacks.length;
+      settings.playbacks.push({ audio: "target", subtitles: "target", speed: computePassSpeed(index) });
+    }
+    if (currentlyEnabled.length === 1 && settings.playbacks[currentlyEnabled[0]]?.enabled === false) {
+      delete settings.playbacks[currentlyEnabled[0]].enabled;
+    }
+    const pass = settings.playbacks[passIdx] || {
+      audio: "target", subtitles: "target", speed: computePassSpeed(passIdx)
+    };
+    if (enabled) delete pass.enabled;
+    else pass.enabled = false;
+    settings.playbacks[passIdx] = pass;
+
+    discardUnneededDubPrefetch();
+    lastAppliedPassConfig = null;
+    passConfigRevision++;
+    saveHudSettings();
+    if (!enabled && passIdx === currentPassIdx && settings.enabled && loopActive && blocks.length > 0) {
+      if (transitionInProgress) {
+        passSettingsRequestId++;
+        updateHud();
+      } else {
+        const nextIdx = getNextEnabledPassIdx(passIdx);
+        runTransition(currentBlockIdx, nextIdx >= 0 ? nextIdx : getFirstEnabledPassIdx(), blocks[currentBlockIdx].start);
+      }
+      return;
+    }
+    syncDubActivation(currentPassResult);
+    updateHud(currentPassResult?.caps, currentPassResult?.audioRes, currentPassResult?.subRes);
   }
 
   function showDubFeedback(message, isError = false, durationMs = isError ? 6000 : 3500) {
@@ -1422,8 +1512,7 @@
       !loopActive ||
       ttsSettings.dubMode === "off" ||
       !ttsSettings.azureKey.trim() ||
-      !(settings.playbacks || []).slice(0, settings.numPlaybacks || 1)
-        .some(pass => pass.audio === "target")
+      !hasEnabledTargetPass()
     ) return false;
     return aiWorkAllowed();
   }
@@ -2212,6 +2301,7 @@
   }
 
   function pumpDubPrefetchQueue() {
+    if (!shouldPrefetchAiDub()) return;
     while (dubPrefetchRunning < 2 && dubPrefetchQueue.length > 0) {
       const batch = [];
       let chars = 0;
@@ -2664,12 +2754,14 @@
     startingDubCueKey = "";
     dubAudioPlayBlocked = false;
     if (waitingForDubEnd) {
-      const pending = pendingBlockTransition;
+      const pending = pendingBlockTransition && blocks[currentBlockIdx]
+        ? getNextBoundaryTransition(blocks[currentBlockIdx]) : pendingBlockTransition;
       if (pending) {
         pendingBlockTransition = null;
         if (pending.finish) {
           waitingForDubEnd = false;
           loopActive = false;
+          currentPassIdx = getFirstEnabledPassIdx();
           setDubMuteActive(false, getVideoElement(), null, false);
           const video = getVideoElement();
           if (video) {
@@ -2680,6 +2772,7 @@
               });
             }
           }
+          syncLoopTickerState();
           updateHud();
           return;
         }
@@ -2908,7 +3001,8 @@
       if (blockChanged && settings.enabled && loopActive) notifyTranscriptUpdated();
       if (seekPromise) await seekPromise;
 
-      const res = await applyPassSettings(currentPassIdx, userMuted);
+      const res = isPassEnabled(currentPassIdx)
+        ? await applyPassSettings(currentPassIdx, userMuted) : null;
 
       if (target !== null && res?.audioRes?.ok && !res.audioRes.unchanged) {
         await wait(350);
@@ -2929,10 +3023,17 @@
       lastTickTime = video ? video.currentTime : null;
       manualSeeking = false;
       transitionInProgress = false;
+      const needsEnabledPass = settings.enabled && loopActive && blocks[currentBlockIdx] &&
+        !isPassEnabled(currentPassIdx);
+      if (needsEnabledPass) {
+        const nextIdx = getNextEnabledPassIdx(currentPassIdx);
+        runTransition(currentBlockIdx, nextIdx >= 0 ? nextIdx : getFirstEnabledPassIdx(),
+          blocks[currentBlockIdx].start, shouldResumeAfterTransition);
+      }
       ensureDubPrefetchForCurrentBlock();
       updateHud();
       renderCustomSubtitle();
-      if (shouldResumeAfterTransition && video?.paused) {
+      if (!needsEnabledPass && shouldResumeAfterTransition && video?.paused) {
         const requestId = passSettingsRequestId;
         const playPromise = video.play();
         if (shouldUseAiDub()) syncDubPlayback(video);
@@ -3001,7 +3102,7 @@
     const blockChanged = nextBlockIdx !== currentBlockIdx;
     if (blockChanged) {
       currentBlockIdx = nextBlockIdx;
-      currentPassIdx = 0;
+      currentPassIdx = getFirstEnabledPassIdx();
       currentPassResult = null;
     }
     seekedPastBlockEnd = isTimeInBlockGap(currentBlockIdx, timeSec);
@@ -3066,29 +3167,34 @@
     }
     const targetCue = cues[targetIdx];
     const targetBlockIdx = findBlockIndexForCueIndex(targetIdx);
-    const nextPassIdx = targetBlockIdx === currentBlockIdx ? currentPassIdx : 0;
+    const nextPassIdx = targetBlockIdx === currentBlockIdx ? currentPassIdx : getFirstEnabledPassIdx();
     runTransition(targetBlockIdx, nextPassIdx, targetCue.start);
     scheduleTranslationBatches();
   }
 
   function stepPass(delta) {
     if (blocks.length === 0) return;
-    const totalPasses = settings.numPlaybacks || 1;
     let nextBlockIdx = currentBlockIdx;
-    let nextPassIdx = currentPassIdx + delta;
-    if (nextPassIdx >= totalPasses) {
-      if (currentBlockIdx < blocks.length - 1) {
+    let nextPassIdx = currentPassIdx;
+    if (delta > 0) {
+      const next = getNextEnabledPassIdx(currentPassIdx);
+      if (next >= 0) {
+        nextPassIdx = next;
+      } else if (currentBlockIdx < blocks.length - 1) {
         nextBlockIdx++;
-        nextPassIdx = 0;
+        nextPassIdx = getFirstEnabledPassIdx();
       } else {
-        nextPassIdx = totalPasses - 1;
+        nextPassIdx = getLastEnabledPassIdx();
       }
-    } else if (nextPassIdx < 0) {
-      if (currentBlockIdx > 0) {
+    } else if (delta < 0) {
+      const previous = getPrevEnabledPassIdx(currentPassIdx);
+      if (previous >= 0) {
+        nextPassIdx = previous;
+      } else if (currentBlockIdx > 0) {
         nextBlockIdx--;
-        nextPassIdx = totalPasses - 1;
+        nextPassIdx = getLastEnabledPassIdx();
       } else {
-        nextPassIdx = 0;
+        nextPassIdx = getFirstEnabledPassIdx();
       }
     }
     runTransition(nextBlockIdx, nextPassIdx, blocks[nextBlockIdx].start);
@@ -3144,10 +3250,10 @@
     const video = getVideoElement();
     const curTime = video ? video.currentTime : 0;
     currentBlockIdx = findBlockIndexForTime(curTime);
-    currentPassIdx = 0;
+    currentPassIdx = getFirstEnabledPassIdx();
     notifyTranscriptUpdated();
     if (settings.enabled && loopActive && blocks.length > 0) {
-      applyPassSettings(0);
+      applyPassSettings(currentPassIdx);
     }
     updateHud();
     renderCustomSubtitle();
@@ -3744,6 +3850,13 @@
     info.appendChild(statusText);
     info.appendChild(metaText);
 
+    const passesBar = document.createElement("div");
+    passesBar.className = "ytll-passes";
+    for (const type of ["pointerdown", "mousedown", "touchstart", "click"]) {
+      passesBar.addEventListener(type, event => event.stopPropagation());
+    }
+    info.appendChild(passesBar);
+
     const actions = document.createElement("div");
     actions.className = "ytll-actions";
 
@@ -3948,7 +4061,7 @@
       unlockDubAudio();
       if (blocks.length === 0) return;
       const idx = Math.max(0, currentBlockIdx - 1);
-      runTransition(idx, 0, blocks[idx].start);
+      runTransition(idx, getFirstEnabledPassIdx(), blocks[idx].start);
       scheduleTranslationBatches();
     });
 
@@ -3957,7 +4070,7 @@
       unlockDubAudio();
       if (blocks.length === 0) return;
       const idx = Math.min(blocks.length - 1, currentBlockIdx + 1);
-      runTransition(idx, 0, blocks[idx].start);
+      runTransition(idx, getFirstEnabledPassIdx(), blocks[idx].start);
     });
 
     prevCueBtn.addEventListener("click", (e) => {
@@ -4110,6 +4223,8 @@
       subtitleOverlay,
       subtitleTargetLine,
       subtitleSourceLine,
+      passesBar,
+      passesSignature: "",
       progressTrack,
       progressFill,
       progressTicksSignature: ""
@@ -4124,6 +4239,62 @@
     if (!videoCacheSavedAt) return "Not stored";
     const ageHours = Math.floor(Math.max(0, Date.now() - videoCacheSavedAt) / 3600000);
     return ageHours > 0 ? `Stored (${ageHours}h ago)` : "Stored";
+  }
+
+  function renderPassToggles() {
+    if (!hud.passesBar) return;
+    const total = getTotalPassCount();
+    const enabledList = getEnabledPassIndices();
+    hud.passesBar.hidden = !settings.enabled;
+    if (!settings.enabled) return;
+
+    const signature = JSON.stringify([
+      total, currentPassIdx, loopActive, settings.sourceLang, settings.targetLang,
+      Array.from({ length: total }, (_, i) => {
+        const cfg = getPassConfig(i);
+        return [cfg.audioMode, cfg.subMode, cfg.speed, isPassEnabled(i)];
+      })
+    ]);
+    if (signature === hud.passesSignature) return;
+    hud.passesSignature = signature;
+
+    const nodes = [];
+    for (let i = 0; i < total; i++) {
+      const cfg = getPassConfig(i);
+      const enabled = isPassEnabled(i);
+      const locked = enabled && enabledList.length === 1;
+      const label = document.createElement("label");
+      label.className = "ytll-pass-pill";
+      if (loopActive && i === currentPassIdx) label.classList.add("ytll-pass-active");
+      if (!enabled) label.classList.add("ytll-pass-off");
+      if (locked) label.classList.add("ytll-pass-locked");
+      label.title = `Pass ${i + 1}: ${cfg.audioLang} audio, ${cfg.subMode} subs, ${cfg.speed.toFixed(2)}x`;
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = enabled;
+      checkbox.disabled = locked;
+      checkbox.setAttribute("aria-label", `Enable Pass ${i + 1} (${cfg.audioLang} ${cfg.speed.toFixed(2)}x)`);
+      checkbox.addEventListener("click", event => event.stopPropagation());
+      checkbox.addEventListener("change", event => {
+        event.stopPropagation();
+        unlockDubAudio();
+        togglePassEnabled(i, checkbox.checked);
+      });
+
+      const text = document.createElement("span");
+      const langCode = String(cfg.audioLang || "").toUpperCase();
+      text.textContent = `${i + 1}·${langCode} ${cfg.speed.toFixed(2).replace(/\.00$/, "")}x`;
+      label.appendChild(checkbox);
+      label.appendChild(text);
+      nodes.push(label);
+    }
+    if (typeof hud.passesBar.replaceChildren === "function") {
+      hud.passesBar.replaceChildren(...nodes);
+    } else {
+      hud.passesBar.textContent = "";
+      nodes.forEach(node => hud.passesBar.appendChild(node));
+    }
   }
 
   function updateHud(caps, audioRes, subRes) {
@@ -4148,6 +4319,7 @@
     hud.metaText.classList.toggle("ytll-ai-dub-error", hasError);
     renderCustomSubtitle();
     updatePassProgress();
+    renderPassToggles();
 
     if (!settings.enabled) {
       hud.root.classList.add("ytll-hidden");
@@ -4176,11 +4348,16 @@
 
     const blk = blocks[currentBlockIdx];
     const cfg = getPassConfig(currentPassIdx);
-    const totalPasses = settings.numPlaybacks || 1;
+    const totalPasses = getTotalPassCount();
+    const enabledPasses = getEnabledPassIndices();
+    const enabledPos = Math.max(0, enabledPasses.indexOf(currentPassIdx));
+    const passLabel = enabledPasses.length === totalPasses
+      ? `Pass ${currentPassIdx + 1}/${totalPasses}`
+      : `Pass ${currentPassIdx + 1} (${enabledPos + 1}/${enabledPasses.length})`;
 
     hud.statusText.textContent =
       `Subs ${blk.subStartNum}–${blk.subEndNum} (${currentBlockIdx + 1}/${blocks.length}) • ` +
-      `Pass ${currentPassIdx + 1}/${totalPasses} • ${cfg.speed.toFixed(2)}x`;
+      `${passLabel} • ${cfg.speed.toFixed(2)}x`;
 
     const subDisplay =
       cfg.subMode === "off"
@@ -4234,6 +4411,32 @@
     }
   }
 
+  function getNextBoundaryTransition(block) {
+    const nextPassIdx = getNextEnabledPassIdx(currentPassIdx);
+    if (nextPassIdx >= 0) {
+      return { nextBlockIdx: currentBlockIdx, nextPassIdx, seekTarget: block.start };
+    }
+    if (currentBlockIdx < blocks.length - 1) {
+      const nextBlockIdx = currentBlockIdx + 1;
+      return { nextBlockIdx, nextPassIdx: getFirstEnabledPassIdx(), seekTarget: blocks[nextBlockIdx].start };
+    }
+    return { finish: true };
+  }
+
+  function advanceAtBlockBoundary(video, block, forceResume = false) {
+    const next = getNextBoundaryTransition(block);
+    if (!next.finish) {
+      runTransition(next.nextBlockIdx, next.nextPassIdx, next.seekTarget, forceResume);
+      return;
+    }
+    currentPassIdx = getFirstEnabledPassIdx();
+    loopActive = false;
+    setDubMuteActive(false, video);
+    if (video) video.playbackRate = 1.0;
+    syncLoopTickerState();
+    updateHud();
+  }
+
   function handleBlockBoundaryReached(video, blk, isEnded = false) {
     if (!blk) return;
     const nowTime = video ? video.currentTime : 0;
@@ -4248,43 +4451,14 @@
     if (dubStillSpeaking) {
       const checkThreshold = isEnded ? blockEnd : Math.min((activeDubGroup?.end ?? cues[activeDubCueIdx]?.end) - 0.05, blockEnd - 0.05);
       if (isEnded || nowTime >= checkThreshold) {
-        const totalPasses = settings.numPlaybacks || 1;
-        if (currentPassIdx < totalPasses - 1) {
-          pendingBlockTransition = {
-            nextBlockIdx: currentBlockIdx,
-            nextPassIdx: currentPassIdx + 1,
-            seekTarget: blk.start
-          };
-        } else if (currentBlockIdx < blocks.length - 1) {
-          const nextIdx = currentBlockIdx + 1;
-          pendingBlockTransition = {
-            nextBlockIdx: nextIdx,
-            nextPassIdx: 0,
-            seekTarget: blocks[nextIdx].start
-          };
-        } else {
-          pendingBlockTransition = { finish: true };
-        }
+        pendingBlockTransition = getNextBoundaryTransition(blk);
         waitingForDubEnd = true;
         if (video) video.pause();
         return;
       }
     }
 
-    const totalPasses = settings.numPlaybacks || 1;
-    if (currentPassIdx < totalPasses - 1) {
-      runTransition(currentBlockIdx, currentPassIdx + 1, blk.start, isEnded);
-    } else if (currentBlockIdx < blocks.length - 1) {
-      const nextIdx = currentBlockIdx + 1;
-      runTransition(nextIdx, 0, blocks[nextIdx].start, isEnded);
-    } else {
-      currentPassIdx = 0;
-      loopActive = false;
-      setDubMuteActive(false, video);
-      if (video) video.playbackRate = 1.0;
-      syncLoopTickerState();
-      updateHud();
-    }
+    advanceAtBlockBoundary(video, blk, isEnded);
   }
   function startLoopTicker() {
     tickTimer = setInterval(() => {
@@ -4396,23 +4570,7 @@
       if (dubStillSpeaking) {
         const cueEndThreshold = (activeDubGroup?.end ?? cues[activeDubCueIdx]?.end) - 0.05;
         if (nowTime >= endThreshold) {
-          const totalPasses = settings.numPlaybacks || 1;
-          if (currentPassIdx < totalPasses - 1) {
-            pendingBlockTransition = {
-              nextBlockIdx: currentBlockIdx,
-              nextPassIdx: currentPassIdx + 1,
-              seekTarget: blk.start
-            };
-          } else if (currentBlockIdx < blocks.length - 1) {
-            const nextIdx = currentBlockIdx + 1;
-            pendingBlockTransition = {
-              nextBlockIdx: nextIdx,
-              nextPassIdx: 0,
-              seekTarget: blocks[nextIdx].start
-            };
-          } else {
-            pendingBlockTransition = { finish: true };
-          }
+          pendingBlockTransition = getNextBoundaryTransition(blk);
           waitingForDubEnd = true;
           video.pause();
           return;
@@ -4425,22 +4583,7 @@
       }
 
       if (nowTime >= endThreshold) {
-        const totalPasses = settings.numPlaybacks || 1;
-
-        if (currentPassIdx < totalPasses - 1) {
-          runTransition(currentBlockIdx, currentPassIdx + 1, blk.start);
-        } else if (currentBlockIdx < blocks.length - 1) {
-          const nextIdx = currentBlockIdx + 1;
-          runTransition(nextIdx, 0, blocks[nextIdx].start);
-        } else {
-          // Finished the last block of the video
-          currentPassIdx = 0;
-          loopActive = false;
-          setDubMuteActive(false, video);
-          video.playbackRate = 1.0;
-          syncLoopTickerState();
-          updateHud();
-        }
+        advanceAtBlockBoundary(video, blk);
       }
     }, 30);
   }
@@ -4622,7 +4765,7 @@
     cues = [];
     blocks = [];
     currentBlockIdx = 0;
-    currentPassIdx = 0;
+    currentPassIdx = getFirstEnabledPassIdx();
     notifyTranscriptUpdated();
 
     ensureHudMounted();
@@ -4809,7 +4952,7 @@
     cues = [];
     blocks = [];
     currentBlockIdx = 0;
-    currentPassIdx = 0;
+    currentPassIdx = getFirstEnabledPassIdx();
     generatedCueAttemptVideoId = "";
     videoCacheSource = "none";
     videoCacheSavedAt = null;
@@ -4868,7 +5011,7 @@
         return { ok: false, reason: "A valid time and loaded subtitles are required." };
       }
       const blockIdx = findBlockIndexForTime(message.time);
-      const nextPassIdx = blockIdx === currentBlockIdx ? currentPassIdx : 0;
+      const nextPassIdx = blockIdx === currentBlockIdx ? currentPassIdx : getFirstEnabledPassIdx();
       runTransition(blockIdx, nextPassIdx, message.time);
       scheduleTranslationBatches();
       return { ok: true };
@@ -5071,6 +5214,8 @@
     const previousVoice = getActiveAzureVoice();
 
     settings = newSettings;
+    if (!isPassEnabled(currentPassIdx)) currentPassIdx = getFirstEnabledPassIdx();
+    discardUnneededDubPrefetch();
     if (settings.targetLang !== prevTarget) activeVideoDubVoice = "";
     if (previousVoice !== getActiveAzureVoice()) {
       stopDubPlayback();
@@ -5161,9 +5306,6 @@
       applyPassSettings(currentPassIdx);
       updateHud();
     } else {
-      if (currentPassIdx >= settings.numPlaybacks) {
-        currentPassIdx = 0;
-      }
       if (loopActive) applyPassSettings(currentPassIdx);
       else updateHud();
     }

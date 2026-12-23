@@ -760,7 +760,8 @@ function normalizePlaybacks(playbacks, firstSpeed = 1.0, speedIncrement = 0) {
   return playbacks.map((pb, idx) => ({
     audio: pb.audio === "source" ? "source" : "target",
     subtitles: ["target", "source", "both", "off"].includes(pb.subtitles) ? pb.subtitles : "target",
-    speed: normalizeSpeed(pb.speed, firstSpeed + idx * speedIncrement)
+    speed: normalizeSpeed(pb.speed, firstSpeed + idx * speedIncrement),
+    ...(pb.enabled === false ? { enabled: false } : {})
   }));
 }
 
@@ -785,7 +786,7 @@ function renderPlaybacks() {
 
     const title = document.createElement("span");
     title.className = "playback-title";
-    title.textContent = `Playback ${i + 1}`;
+    title.textContent = `Playback ${i + 1}${pb.enabled === false ? " (Disabled)" : ""}`;
 
     const speedControl = document.createElement("div");
     speedControl.className = "speed-control";
@@ -1127,6 +1128,10 @@ function bindEvents() {
     const val = clamp(parseInt(els.numPlaybacks.value, 10), 1, 10, 3);
     state.numPlaybacks = val;
     els.numPlaybacks.value = val;
+    ensurePlaybackCacheSize(val);
+    if (playbackCache.slice(0, val).every(pass => pass.enabled === false)) {
+      delete playbackCache[0].enabled;
+    }
     renderPlaybacks();
     saveSettings();
   });

@@ -156,6 +156,14 @@ function createHarness(options = {}) {
           source: window,
           data: { source: "yt-lang-loop-page", id: message.id, result }
         }));
+      } else if (message.action === "APPLY_PASS" && options.respondApply) {
+        queueMicrotask(() => windowMessageListener({
+          source: window,
+          data: { source: "yt-lang-loop-page", id: message.id, result: {
+            audioRes: { ok: true, unchanged: true }, subRes: { ok: true },
+            caps: { audioTrackCount: 1, hasTargetAudio: false }
+          } }
+        }));
       } else if (message.action === "FETCH_SOURCE_EVENTS" && fetchCaptions) {
         Promise.resolve(fetchCaptions(message.payload.langCode)).then(result => windowMessageListener({
           source: window,
@@ -634,6 +642,95 @@ test("pass progress uses the playable video end and clamps outside the block", (
   h.video.currentTime = 9;
   h.runTicker();
   assert.equal(track.children[0].style.width, "100%");
+});
+
+test("pass toggles persist configurations, skip disabled passes, and lock the final pass", async () => {
+  for (const mobile of [false, true]) {
+    const h = createHarness({ player: true, mobile, respondApply: true });
+    const playbacks = [
+      { audio: "source", subtitles: "both", speed: 0.9 },
+      { audio: "target", subtitles: "source", speed: 0.75 },
+      { audio: "target", subtitles: "off", speed: 1.25 }
+    ];
+    h.hooks.seed("video1", [
+      { start: 0, end: 2, sourceText: "first", targetText: "one" },
+      { start: 6, end: 8, sourceText: "second", targetText: "two" }
+    ], 1);
+    h.changeSettings({ ...h.hooks.settingsSnapshot(), enabled: true, playbacks, numPlaybacks: 3 });
+    await new Promise(resolve => setImmediate(resolve));
+    const root = h.queryAll("#yt-lang-loop-hud")[0];
+    const info = mobile
+      ? root.children.find(child => child.className === "ytll-mobile-popover").children[0]
+      : root.children.find(child => child.className === "ytll-info");
+    const bar = info.children.find(child => child.className === "ytll-passes");
+    const checkbox = index => bar.children[index].children[0];
+    const toggle = async (index, checked) => {
+      const input = checkbox(index);
+      input.checked = checked;
+      input.dispatch("change");
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    const click = async title => {
+      hudActions(root).children.find(child => child.title === title).dispatch("click");
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    assert.equal(bar.children.length, 3);
+    assert.ok(bar.children.every(pill => pill.children[0].checked));
+    h.video.currentTime = 1;
+    await toggle(0, false);
+    assert.deepEqual(plain(h.hooks.navigationState()), { block: 0, pass: 1 });
+    assert.equal(h.video.currentTime, 0);
+    assert.match(h.hooks.statusText(), /Pass 2 \(1\/2\)/);
+    assert.deepEqual(h.storageWrites.at(-1).settings.playbacks[0], { ...playbacks[0], enabled: false });
+
+    await click("Next pass");
+    assert.deepEqual(plain(h.hooks.navigationState()), { block: 0, pass: 2 });
+    await click("Next pass");
+    assert.deepEqual(plain(h.hooks.navigationState()), { block: 1, pass: 1 });
+    await click("Previous pass");
+    assert.deepEqual(plain(h.hooks.navigationState()), { block: 0, pass: 2 });
+    await toggle(2, false);
+    assert.deepEqual(plain(h.hooks.navigationState()), { block: 0, pass: 1 });
+    assert.equal(checkbox(1).disabled, true);
+    const writes = h.storageWrites.length;
+    await toggle(1, false);
+    assert.equal(checkbox(1).checked, true);
+    assert.equal(h.storageWrites.length, writes);
+
+    await toggle(0, true);
+    const saved = h.storageWrites.at(-1).settings;
+    assert.equal(saved.numPlaybacks, 3);
+    assert.deepEqual(saved.playbacks[0], playbacks[0]);
+    assert.equal("enabled" in saved.playbacks[0], false);
+    assert.equal(checkbox(1).disabled, false);
+    await click("Previous pass");
+    assert.deepEqual(plain(h.hooks.navigationState()), { block: 0, pass: 0 });
+  }
+});
+
+test("external pass changes select an enabled pass and recover from all-disabled settings", async () => {
+  const h = createHarness({ player: true, respondApply: true });
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "hello", targetText: "مرحبا" }]);
+  const playbacks = [
+    { audio: "source", subtitles: "both", speed: 0.9, enabled: false },
+    { audio: "target", subtitles: "off", speed: 1.25 }
+  ];
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), enabled: true, numPlaybacks: 2, playbacks });
+  assert.equal(h.hooks.navigationState().pass, 1);
+  const root = h.queryAll("#yt-lang-loop-hud")[0];
+  const bar = root.children.find(child => child.className === "ytll-info").children
+    .find(child => child.className === "ytll-passes");
+  h.changeSettings({ ...h.hooks.settingsSnapshot(), playbacks: [
+    playbacks[0], { ...playbacks[1], enabled: false }
+  ] });
+  assert.equal(h.hooks.navigationState().pass, 0);
+  assert.equal(bar.children[0].children[0].checked, true);
+  assert.equal(bar.children[0].children[0].disabled, true);
+  const second = bar.children[1].children[0];
+  second.checked = true;
+  second.dispatch("change");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(h.storageWrites.at(-1).settings.playbacks.every(pass => pass.enabled !== false));
 });
 
 test("HUD Copy copies the active bilingual cue on desktop and mobile without bubbling", async () => {

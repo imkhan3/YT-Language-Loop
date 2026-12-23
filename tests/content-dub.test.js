@@ -204,7 +204,8 @@ function createHarness(decodedAudio = null, AudioContext = undefined, mobile = f
           const key = makeDubCueKey(cue, index, cueTargetText(cue));
           storeDubCueAudio({ key, cueIdx: index, videoId: currentVideoId, generation: dubCacheGeneration }, "", "audio/wav");
         },
-        shouldPrefetchAiDub, shouldUseAiDub, ensureDubPrefetchForCurrentBlock,
+        shouldPrefetchAiDub, shouldUseAiDub, ensureDubPrefetchForCurrentBlock, togglePassEnabled,
+        handleBlockBoundaryReached, block(index) { return blocks[index]; },
         applyDubAudioVolume, preloadNextDubCue,
         syncDubActivation, syncDubPlayback, setDubMuteActive, attachVideoListeners, stopDubPlayback,
         applyPassSettings, runTransition, seekAndWait, generateBilingualCuesForDubbing,
@@ -1020,6 +1021,81 @@ test("prefetch policy respects configured target passes, credentials, and native
   assert.equal(h.hooks.shouldPrefetchAiDub(), false);
   h.hooks.setup({ playbacks: passes }, { dubMode: "force", azureKey: "" }, []);
   assert.equal(h.hooks.shouldPrefetchAiDub(), false);
+});
+
+test("prefetch ignores disabled target-audio passes and resumes when one is enabled", () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: structuredClone(passes) }, { dubMode: "force", azureKey: "key" },
+    [{ start: 0, end: 1, sourceText: "source", targetText: "target" }]);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  assert.equal(h.hooks.shouldPrefetchAiDub(), true);
+  h.hooks.togglePassEnabled(1, false);
+  h.hooks.togglePassEnabled(2, false);
+  assert.equal(h.hooks.shouldPrefetchAiDub(), false);
+  assert.equal(h.hooks.desired().length, 0);
+  h.hooks.togglePassEnabled(1, true);
+  assert.equal(h.hooks.shouldPrefetchAiDub(), true);
+  assert.ok(h.hooks.desired().length > 0);
+});
+
+test("automatic block boundaries skip disabled passes and start each block on the first enabled pass", async () => {
+  const h = createHarness();
+  const configured = [
+    { ...passes[0], enabled: false },
+    { ...passes[0] },
+    { ...passes[0], enabled: false },
+    { ...passes[0] }
+  ];
+  h.hooks.setup({ playbacks: configured, numPlaybacks: 4, subtitlesPerLoop: 1 }, { dubMode: "off" }, [
+    { start: 0, end: 1, sourceText: "first", targetText: "one" },
+    { start: 3, end: 4, sourceText: "second", targetText: "two" }
+  ]);
+  h.hooks.setPass(1);
+  h.hooks.setTickerState("video1", true, true, false, false);
+  h.video.paused = false;
+  h.advanceTo(1.02);
+  h.tick();
+  assert.equal(h.hooks.currentPass(), 3);
+  await new Promise(resolve => setImmediate(resolve));
+  h.advanceTo(1.02);
+  h.tick();
+  assert.equal(h.hooks.currentBlock(), 1);
+  assert.equal(h.hooks.currentPass(), 1);
+});
+
+test("pending dub boundary respects pass changes made while audio finishes", async () => {
+  const h = createHarness();
+  const configured = Array.from({ length: 3 }, () => ({ ...passes[1] }));
+  h.hooks.setup({ playbacks: configured }, { dubMode: "force", azureKey: "key" }, [
+    { start: 0, end: 2, sourceText: "first", targetText: "one" }
+  ]);
+  h.setRuntimeHandler(() => new Promise(() => {}));
+  h.hooks.syncDubActivation(null);
+  h.hooks.loadGroupForPlayback(0);
+  const audio = h.hooks.activeAudio();
+  audio.paused = false;
+  h.video.paused = false;
+  h.hooks.handleBlockBoundaryReached(h.video, h.hooks.block(0), true);
+  assert.equal(h.hooks.waiting(), true);
+  h.hooks.togglePassEnabled(1, false);
+  audio.finish();
+  assert.equal(h.hooks.currentPass(), 2);
+  await new Promise(resolve => setImmediate(resolve));
+});
+
+test("disabling a pass during a pending transition selects an enabled pass after the seek", async () => {
+  const h = createHarness();
+  h.hooks.setup({ playbacks: structuredClone(passes) }, { dubMode: "off" }, [
+    { start: 0, end: 2, sourceText: "first", targetText: "one" }
+  ]);
+  h.setAutoSeeked(false);
+  const transition = h.hooks.runTransition(0, 1, 0);
+  h.hooks.togglePassEnabled(1, false);
+  h.setAutoSeeked(true);
+  h.emitVideo("seeked");
+  await transition;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.hooks.currentPass(), 2);
 });
 
 test("auto prefetch waits for capabilities and respects native audio; force bypasses the wait", async () => {
