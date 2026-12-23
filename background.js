@@ -1,4 +1,4 @@
-const TTS_TEST_PHRASE = "مرحباً بكم، هذا اختبار للصوت العربي الفصيح.";
+const TTS_TEST_PHRASE = "مرحبًا بكم، هذا اختبار للصوت العربي الفصيح.";
 const inFlight = new Map();
 const translationInFlight = new Map();
 let audioCacheGeneration = 0;
@@ -196,6 +196,50 @@ function getTranslationStyleInstruction(targetLang, translationLevel = "natural"
     : `Use natural, idiomatic ${language} suitable for spoken subtitles.`;
 }
 
+function normalizeArabicFathatayn(text) {
+  return String(text ?? "").replace(
+    /([\u0621-\u064A])([\u064B-\u065F\u0670]*)([اى])\u064B/g,
+    (match, letter, marks, alif) => letter + marks.replace(/[\u064B\u064E]/g, "") + "\u064B" + alif
+  );
+}
+
+function stripFillerSounds(text, options = {}) {
+  const allowEnShort = options.allowEnShort !== false;
+  let result = normalizeArabicFathatayn(text);
+  let removed = false;
+  result = result.replace(/[\p{L}\p{M}\p{N}]+(?:[-'’][\p{L}\p{M}\p{N}]+)*/gu, (word, offset, source) => {
+    const arabic = /^(?:ه[\u064B-\u065F\u0670]*م(?:[\u064B-\u065F\u0670]*م)+[\u064B-\u065F\u0670]*ا?|م(?:[\u064B-\u065F\u0670]*م){2,}[\u064B-\u065F\u0670]*ا?|هم\u0651\u064Bا?|مم\u064Bا)$/u.test(word);
+    const english = allowEnShort && word !== word.toUpperCase() && /^(?:um+|uh+|hm+|mm+|erm+|er)$/i.test(word);
+    if ((!arabic && !english) || /\p{N}\s+$/u.test(source.slice(0, offset))) return word;
+    removed = true;
+    return "";
+  });
+  if (!removed) return result;
+  return result
+    .replace(/(^|[\s([{])[,،]\s*/gu, "$1")
+    .replace(/([,،;؛])\s*[,،;؛]+/gu, "$1")
+    .replace(/[,،;؛]\s*([.!?؟])/gu, "$1")
+    .replace(/\s+([.!?؟،,؛;])/gu, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cleanTranslationText(text, targetLang) {
+  const language = String(targetLang || "").trim().toLowerCase();
+  return stripFillerSounds(normalizeArabicFathatayn(text), {
+    allowEnShort: !language || language === "en" || language.startsWith("en-") ||
+      language === "ar" || language.startsWith("ar-")
+  });
+}
+
+function getFillerAndOrthographyInstruction(targetLang) {
+  const language = targetLang.trim().toLowerCase();
+  if (language === "ar" || language.startsWith("ar-")) {
+    return "Omit spoken hesitation fillers such as um, uh, hmm, and erm rather than translating or transliterating them. When using fathatayn with a trailing alif or alif maqṣūra, place fathatayn on the preceding consonant (for example, شكرًا, not شكراً).";
+  }
+  return "Omit spoken hesitation fillers such as um, uh, hmm, and erm instead of translating them.";
+}
+
 function makeTranslationPrompt(text, sourceLang, targetLang, contextSentences = [], translationLevel = "natural") {
   if (typeof text !== "string" || !text.trim()) {
     throw new Error("Translation text must not be empty.");
@@ -211,7 +255,7 @@ function makeTranslationPrompt(text, sourceLang, targetLang, contextSentences = 
   return (
     `Translate the following text from ${sourceLang.trim()} to ${targetLang.trim()}.\n` +
     contextBlock +
-    `${getTranslationStyleInstruction(targetLang, translationLevel)} Return only the translation, with no notes or quotations.\n\n` +
+    `${getTranslationStyleInstruction(targetLang, translationLevel)} ${getFillerAndOrthographyInstruction(targetLang)} Return only the translation, with no notes or quotations.\n\n` +
     text.trim()
   );
 }
@@ -281,7 +325,7 @@ function makeBatchTranslationPrompt(items, sourceLang, targetLang, translationLe
   return (
     `Translate each subtitle cue in the JSON array from ${sourceLang.trim()} to ${targetLang.trim()}.\n` +
     firstContext +
-    `${getTranslationStyleInstruction(targetLang, translationLevel)} Keep each translation aligned 1-to-1 with its id.\n` +
+    `${getTranslationStyleInstruction(targetLang, translationLevel)} ${getFillerAndOrthographyInstruction(targetLang)} Keep each translation aligned 1-to-1 with its id.\n` +
     (payloadItems.some(item => "targetSec" in item || item.continues)
       ? "Keep each translation concise and roughly match its targetSec spoken duration when provided. When continues is true, the cue continues mid-sentence into the next id—keep the phrasing connected and do not end it with a period.\n"
       : "") +
@@ -391,32 +435,36 @@ async function executeTranslation(settings, runGemini, runGroq) {
 async function translateCached(text, sourceLang, targetLang, forceRefresh, contextSentences = []) {
   const settings = await getTranslationSettings();
   const model = settings.geminiApiKey.trim() ? settings.geminiModel : null;
-  const key = await createTranslationCacheKey(text, sourceLang, targetLang, contextSentences, settings.translationLevel);
+  const sourceText = stripFillerSounds(text, {
+    allowEnShort: /^(?:en|ar)(?:-|$)/i.test(String(sourceLang || "").trim())
+  });
+  const key = await createTranslationCacheKey(sourceText, sourceLang, targetLang, contextSentences, settings.translationLevel);
 
   if (!forceRefresh) {
     const cached = await YTLLTranslationCache.get(key);
     if (cached?.translatedText) {
-      return { ok: true, translatedText: cached.translatedText, cached: true, ...cachedModelInfo([cached], model) };
+      return { ok: true, translatedText: cleanTranslationText(cached.translatedText, targetLang), cached: true, ...cachedModelInfo([cached], model) };
     }
   }
 
   if (translationInFlight.has(key)) {
     const result = await translationInFlight.get(key);
-    return { ok: true, translatedText: result.value, cached: false, usedModel: result.usedModel, fallbackFrom: result.fallbackFrom };
+    return { ok: true, translatedText: cleanTranslationText(result.value, targetLang), cached: false, usedModel: result.usedModel, fallbackFrom: result.fallbackFrom };
   }
 
   const translation = (async () => {
     const result = await executeTranslation(
       settings,
       selectedModel => requestGeminiTranslation(
-        text, sourceLang, targetLang, settings.geminiApiKey, selectedModel, contextSentences, settings.translationLevel
+        sourceText, sourceLang, targetLang, settings.geminiApiKey, selectedModel, contextSentences, settings.translationLevel
       ),
       selectedModel => requestGroqTranslation(
-        text, sourceLang, targetLang, settings.groqApiKey, selectedModel, contextSentences, settings.translationLevel
+        sourceText, sourceLang, targetLang, settings.groqApiKey, selectedModel, contextSentences, settings.translationLevel
       )
     );
-    await YTLLTranslationCache.put({ key, translatedText: result.value, usedModel: result.usedModel, createdAt: Date.now() });
-    return result;
+    const value = cleanTranslationText(result.value, targetLang);
+    await YTLLTranslationCache.put({ key, translatedText: value, usedModel: result.usedModel, createdAt: Date.now() });
+    return { ...result, value };
   })();
   translationInFlight.set(key, translation);
   try {
@@ -443,7 +491,9 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
   const validItems = [];
   for (const item of items) {
     const index = item?.index;
-    const text = typeof item?.text === "string" ? item.text.trim() : "";
+    const text = typeof item?.text === "string" ? stripFillerSounds(item.text.trim(), {
+      allowEnShort: /^(?:en|ar)(?:-|$)/i.test(String(sourceLang || "").trim())
+    }) : "";
     const prevContext = Array.isArray(item?.prevContext) ? item.prevContext : [];
     if (!Number.isInteger(index) || !text) continue;
     validItems.push({ index, text, prevContext, approxSec: item.approxSec, continues: item.continues });
@@ -456,7 +506,7 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
   for (let i = 0; i < candidates.length; i++) {
     const item = candidates[i];
     if (cachedRecords[i]?.translatedText) {
-      translations[item.index] = cachedRecords[i].translatedText;
+      translations[item.index] = cleanTranslationText(cachedRecords[i].translatedText, targetLang);
       cachedCount += 1;
       matchedRecords.push(cachedRecords[i]);
     } else {
@@ -508,7 +558,10 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
         selectedModel => requestGroqBatchTranslation(uncached, sourceLang, targetLang, settings.groqApiKey, selectedModel, settings.translationLevel)
       );
     const byId = single ? new Map([[0, result.value]]) : result.value;
-    const values = uncached.map((_, index) => byId.get(index));
+    const values = uncached.map((_, index) => {
+      const value = byId.get(index);
+      return typeof value === "string" ? cleanTranslationText(value, targetLang) : value;
+    });
     const records = uncached.flatMap((item, index) => values[index] ? [{
       key: item.key, translatedText: values[index], usedModel: result.usedModel, createdAt: Date.now()
     }] : []);
@@ -518,10 +571,11 @@ async function translateBatchCached(items, sourceLang, targetLang, forceRefresh)
       if (values[index]) continue;
       try {
         const missing = await singleRequest(uncached[index], result);
+        const translatedText = cleanTranslationText(missing.value, targetLang);
         await YTLLTranslationCache.putTranslationBatch([{
-          key: uncached[index].key, translatedText: missing.value, usedModel: missing.usedModel, createdAt: Date.now()
+          key: uncached[index].key, translatedText, usedModel: missing.usedModel, createdAt: Date.now()
         }]);
-        values[index] = missing.value;
+        values[index] = translatedText;
         result.usedModel = missing.usedModel;
         result.fallbackFrom = missing.fallbackFrom;
       } catch (error) {
@@ -568,21 +622,18 @@ function normalizePhraseSegments(item) {
   });
 }
 
-function phraseIdentityText(text, segments) {
-  return segments
-    ? `phrase:${JSON.stringify(segments.map(seg => [normalizeText(seg.text), seg.breakBeforeMs]))}`
-    : text;
-}
-
-async function createCacheKey(voice, text) {
-  const normalized = normalizeText(text);
+async function createCacheKey(voice, text, segments = null) {
+  const identity = segments
+    ? `phrase:${JSON.stringify(segments.map(seg => [normalizeText(cleanText(seg.text, voice)), seg.breakBeforeMs]))}`
+    : cleanText(text, voice);
+  const normalized = normalizeText(identity);
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalized));
   const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
   return `${voice}::${hash}`;
 }
 
-function cleanText(text) {
-  let result = text;
+function cleanText(text, voice) {
+  let result = String(text ?? "");
   
   result = result.replace(/\[[^\]\r\n]{1,60}\]/g, "");
   result = result.replace(/[\u266A\u266B\u{1F3B5}\u{1F3B6}]+/gu, "");
@@ -593,9 +644,12 @@ function cleanText(text) {
     const isLatinGloss = /^[A-Za-z0-9\s'".,!?:;&-]+$/.test(contents);
     const hasArabicBefore = /[\u0600-\u06FF]/.test(source.slice(0, offset));
     return isLatinGloss && hasArabicBefore ? "" : match;
-  }).replace(/\s+/g, " ").trim();
-  
-  return result;
+  });
+  const locale = voice ? getVoiceLocale(voice).toLowerCase() : "";
+  const allowEnShort = !locale || locale.startsWith("en-") || locale.startsWith("ar-");
+  result = normalizeArabicFathatayn(result);
+  result = stripFillerSounds(result, { allowEnShort });
+  return result.replace(/\s+/g, " ").trim();
 }
 
 function escapeXml(text) {
@@ -630,7 +684,7 @@ function textToInnerSsml(text, voice) {
       seg.inner
     ).join("");
   }
-  const cleaned = cleanText(text);
+  const cleaned = cleanText(text, voice);
   if (!/[\p{L}\p{N}]/u.test(cleaned)) return "";
 
   const normalizedVoice = voice.toLowerCase();
@@ -739,7 +793,7 @@ async function synthesizeCached(text, voice, forceRefresh, segments = null) {
   const selectedVoice = voice || settings.azureVoice;
   validateVoice(selectedVoice);
   const voiceName = selectedVoice.trim();
-  const key = await createCacheKey(voiceName, phraseIdentityText(text, segments));
+  const key = await createCacheKey(voiceName, text, segments);
 
   if (!forceRefresh) {
     const cached = await YTLLTTSCache.get(key);
@@ -820,7 +874,7 @@ async function synthesizeBatchCached(items, voice) {
   }
   const candidates = await Promise.all(validItems.map(async item => ({
     ...item,
-    cacheKey: await createCacheKey(voiceName, phraseIdentityText(item.text, item.segments))
+    cacheKey: await createCacheKey(voiceName, item.text, item.segments)
   })));
   const cachedRecords = await YTLLTTSCache.getBatch(candidates.map(item => item.cacheKey));
   if (generation !== audioCacheGeneration) {
@@ -933,7 +987,7 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
           typeof message.audioBase64 !== "string") {
         throw new Error("Invalid TTS cache payload.");
       }
-      const key = await createCacheKey(selectedVoice.trim(), phraseIdentityText(message.text || "", segments));
+      const key = await createCacheKey(selectedVoice.trim(), message.text || "", segments);
       if (generation !== audioCacheGeneration) {
         throw new Error("Audio cache was cleared during the request.");
       }

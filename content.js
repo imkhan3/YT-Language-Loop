@@ -274,10 +274,10 @@
       let segmented = [];
       try {
         const json = JSON.parse(payload.raw);
-        if (Array.isArray(json.events)) segmented = segmentRawEvents(json.events);
+        if (Array.isArray(json.events)) segmented = segmentRawEvents(json.events, settings.sourceLang);
       } catch (_) {}
       if (segmented.length === 0) {
-        segmented = parseSubtitles(payload.raw).map(cue => ({
+        segmented = parseSubtitles(payload.raw, settings.sourceLang).map(cue => ({
           start: cue.start,
           end: cue.end,
           sourceText: cue.text,
@@ -301,7 +301,7 @@
   });
 
   // Parse YouTube JSON3 or XML subtitle formats into [{ start, end, text }] (seconds)
-  function parseSubtitles(raw) {
+  function parseSubtitles(raw, language = settings.sourceLang) {
     if (!raw || typeof raw !== "string") return [];
     const trimmed = raw.trim();
 
@@ -314,7 +314,7 @@
         for (const ev of events) {
           if (!ev.segs || typeof ev.tStartMs !== "number") continue;
           const rawText = ev.segs.map((s) => s.utf8 || "").join("").replace(/\s+/g, " ").trim();
-          const text = stripNonSpeechAnnotations(rawText);
+          const text = stripNonSpeechAnnotations(rawText, language);
           if (!text) continue;
           const start = ev.tStartMs / 1000;
           const dur = (ev.dDurationMs || 2000) / 1000;
@@ -335,7 +335,7 @@
           const start = parseFloat(node.getAttribute("start") || "0");
           const dur = parseFloat(node.getAttribute("dur") || "2");
           const rawText = (node.textContent || "").replace(/\s+/g, " ").trim();
-          const text = stripNonSpeechAnnotations(rawText);
+          const text = stripNonSpeechAnnotations(rawText, language);
           if (text) out.push({ start, end: start + dur, text });
         }
         return normalizeCues(out);
@@ -346,7 +346,7 @@
         const t = parseFloat(node.getAttribute("t") || "0") / 1000;
         const d = parseFloat(node.getAttribute("d") || "2000") / 1000;
         const rawText = (node.textContent || "").replace(/\s+/g, " ").trim();
-        const text = stripNonSpeechAnnotations(rawText);
+        const text = stripNonSpeechAnnotations(rawText, language);
         if (text) out.push({ start: t, end: t + d, text });
       }
       return normalizeCues(out);
@@ -366,7 +366,7 @@
     return list;
   }
 
-  function stripNonSpeechAnnotations(text) {
+  function stripNonSpeechAnnotations(text, lang = settings.sourceLang) {
     if (typeof text !== "string") return "";
     let result = text;
 
@@ -375,26 +375,55 @@
     result = result.replace(/^\s*[\u266A\u266B].*[\u266A\u266B]\s*$/gm, "");
     result = result.replace(/\(\s*(?:music|applause|laughter|laughing|laughs|chuckles|snorts?|sighs?|groans?|coughs?|sneezes?|gasps?|cheering|cheers|crying|sobbing|screaming|yelling|whispering|bleep|censored|inaudible|indistinct|crosstalk|sfx|sound\s+effects?|background\s+noise|silence|موسيقى|تصفيق|ضحك|تنهد|سعال|صمت)(?:\s|[^)\r\n]){0,40}\)/gi, "");
     result = result.replace(/\*\s*(?:music|applause|laughter|laughing|laughs|chuckles|snorts?|sighs?|groans?|coughs?|cheering|crying|gasps?|sfx)\s*\*/gi, "");
+    const allowEnShort = !lang || matchesLanguageCode(lang.trim(), "en") || matchesLanguageCode(lang.trim(), "ar");
+    result = normalizeArabicFathatayn(result);
+    result = stripFillerSounds(result, { allowEnShort });
     result = result.replace(/\s+/g, " ").trim();
 
     if (!/[\p{L}\p{N}]/u.test(result)) return "";
     return result;
   }
 
-  function cleanCaptionText(text) {
-    if (typeof text !== "string") return "";
-    const cleaned = stripNonSpeechAnnotations(text);
-    if (!cleaned) return "";
-    return cleaned;
+  function normalizeArabicFathatayn(text) {
+    return String(text ?? "").replace(
+      /([\u0621-\u064A])([\u064B-\u065F\u0670]*)([اى])\u064B/g,
+      (match, letter, marks, alif) => letter + marks.replace(/[\u064B\u064E]/g, "") + "\u064B" + alif
+    );
   }
 
-  function segmentRawEvents(events) {
+  function stripFillerSounds(text, options = {}) {
+    const allowEnShort = options.allowEnShort !== false;
+    let result = normalizeArabicFathatayn(text);
+    let removed = false;
+    result = result.replace(/[\p{L}\p{M}\p{N}]+(?:[-'’][\p{L}\p{M}\p{N}]+)*/gu, (word, offset, source) => {
+      const arabic = /^(?:ه[\u064B-\u065F\u0670]*م(?:[\u064B-\u065F\u0670]*م)+[\u064B-\u065F\u0670]*ا?|م(?:[\u064B-\u065F\u0670]*م){2,}[\u064B-\u065F\u0670]*ا?|هم\u0651\u064Bا?|مم\u064Bا)$/u.test(word);
+      const english = allowEnShort && word !== word.toUpperCase() && /^(?:um+|uh+|hm+|mm+|erm+|er)$/i.test(word);
+      if ((!arabic && !english) || /\p{N}\s+$/u.test(source.slice(0, offset))) return word;
+      removed = true;
+      return "";
+    });
+    if (!removed) return result;
+    return result
+      .replace(/(^|[\s([{])[,،]\s*/gu, "$1")
+      .replace(/([,،;؛])\s*[,،;؛]+/gu, "$1")
+      .replace(/[,،;؛]\s*([.!?؟])/gu, "$1")
+      .replace(/\s+([.!?؟،,؛;])/gu, "$1")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function cleanCaptionText(text, language = settings.sourceLang) {
+    if (typeof text !== "string") return "";
+    return stripNonSpeechAnnotations(text, language);
+  }
+
+  function segmentRawEvents(events, language = settings.sourceLang) {
     if (!Array.isArray(events)) return [];
 
     const fragments = [];
     for (const ev of events) {
       if (!ev?.segs || typeof ev.tStartMs !== "number") continue;
-      const text = cleanCaptionText(ev.segs.map(seg => seg?.utf8 || "").join(""));
+      const text = cleanCaptionText(ev.segs.map(seg => seg?.utf8 || "").join(""), language);
       if (!text) continue;
       const start = ev.tStartMs / 1000;
       const end = start + ((ev.dDurationMs || 2000) / 1000);
@@ -405,7 +434,7 @@
     let current = [];
     const flush = () => {
       if (current.length === 0) return;
-      const sourceText = current.map(fragment => fragment.text).join(" ").replace(/\s+/g, " ").trim();
+      const sourceText = cleanCaptionText(current.map(fragment => fragment.text).join(" "), language);
       if (sourceText) {
         segments.push({
           start: current[0].start,
@@ -611,8 +640,8 @@
         return {
           start: Math.min(...group.cues.map((cue) => cue.start)),
           end: Math.max(...group.cues.map((cue) => cue.end)),
-          sourceText,
-          targetText
+          sourceText: normalizeArabicFathatayn(sourceText),
+          targetText: normalizeArabicFathatayn(targetText)
         };
       })
     );
@@ -758,9 +787,9 @@
             channel: typeof result.metadata?.channel === "string" ? result.metadata.channel : ""
           };
           const segmented = Array.isArray(result.events) && result.events.length > 0
-            ? segmentRawEvents(result.events)
+            ? segmentRawEvents(result.events, langCode)
             : (() => {
-              const parsed = parseSubtitles(result.raw);
+              const parsed = parseSubtitles(result.raw, langCode);
               return parsed.map(cue => ({
                 start: cue.start,
                 end: cue.end,
@@ -1374,17 +1403,18 @@
 
   function cueTargetText(cue) {
     if (typeof cue?.targetText === "string" && cue.targetText.trim()) {
-      const stripped = stripNonSpeechAnnotations(cue.targetText);
-      return stripped;
+      return stripNonSpeechAnnotations(cue.targetText, settings.targetLang);
     }
     return "";
   }
 
   function cueNeedsGeneratedTranslation(cue) {
+    const rawSource = typeof cue?.sourceText === "string"
+      ? cue.sourceText
+      : (typeof cue?.text === "string" ? cue.text : "");
     return (
       !usingSrt &&
-      (typeof cue?.sourceText === "string" ? cue.sourceText.trim() :
-        typeof cue?.text === "string" ? cue.text.trim() : "") &&
+      Boolean(stripNonSpeechAnnotations(rawSource, settings.sourceLang)) &&
       !(typeof cue?.targetText === "string" && cue.targetText.trim())
     );
   }
@@ -1412,7 +1442,7 @@
         if (humanTargetCheck !== check || currentVideoId !== videoId || cues !== cueList ||
             settings.sourceLang !== sourceLang || settings.targetLang !== targetLang || usingSrt) return;
         if (result?.ok && result.raw) {
-          const targets = parseSubtitles(result.raw);
+          const targets = parseSubtitles(result.raw, targetLang);
           if (targets.length === 0) {
             console.warn("[YT Lang Loop] Human target captions contained no readable cues.");
           }
@@ -1600,9 +1630,10 @@
           for (let cueIndex = batch.start; cueIndex < batch.end; cueIndex++) {
             const cue = cueList[cueIndex];
             if (!cue || !cueNeedsGeneratedTranslation(cue)) continue;
-            const text = typeof cue.sourceText === "string"
-              ? cue.sourceText.trim()
-              : (typeof cue.text === "string" ? cue.text.trim() : "");
+            const rawText = typeof cue.sourceText === "string"
+              ? cue.sourceText
+              : (typeof cue.text === "string" ? cue.text : "");
+            const text = stripNonSpeechAnnotations(rawText, settings.sourceLang);
             if (!text) continue;
             batchItems.push({
               index: cueIndex,
@@ -1613,7 +1644,7 @@
                 cueList[cueIndex + 1].start - cue.end < 0.4,
               prevContext: cueList
                 .slice(Math.max(0, cueIndex - 2), cueIndex)
-                .map(previous => typeof previous.sourceText === "string" ? previous.sourceText.trim() : "")
+                .map(previous => stripNonSpeechAnnotations(previous.sourceText, settings.sourceLang))
                 .filter(Boolean)
             });
           }
@@ -1786,7 +1817,8 @@
   }
 
   function makeDubCueKey(cue, cueIdx, text) {
-    return `${currentVideoId}::${getActiveAzureVoice()}::${cueIdx}::${cue.start}::${text}`;
+    const normalizedText = stripNonSpeechAnnotations(text, settings.targetLang);
+    return `${currentVideoId}::${getActiveAzureVoice()}::${cueIdx}::${cue.start}::${normalizedText}`;
   }
 
   function buildDubPhraseGroups(block) {
@@ -3030,14 +3062,16 @@
       dubError: dubFeedbackIsError ? dubFeedback : "",
       activeCueIdx: findCueIndexForTime(getVideoElement()?.currentTime ?? -1),
       translatedCount: cues.filter(cue =>
-        typeof cue.targetText === "string" && cue.targetText.trim()
+        Boolean(cueTargetText(cue))
       ).length,
       cues: cues.map((cue, index) => ({
         index,
         start: cue.start,
         end: cue.end,
-        sourceText: cue.sourceText || "",
-        targetText: cue.targetText || ""
+        sourceText: typeof cue.sourceText === "string" && !cue.sourceText.trim()
+          ? cue.sourceText : cleanCaptionText(cue.sourceText || "", settings.sourceLang),
+        targetText: typeof cue.targetText === "string" && !cue.targetText.trim()
+          ? cue.targetText : cueTargetText(cue)
       }))
     };
   }
@@ -3161,10 +3195,12 @@
 
     const cueIdx = activeSubtitleCueIndex(video);
     const segment = cueIdx >= 0 ? cues[cueIdx] : null;
-    const targetText =
-      segment && (subMode === "target" || subMode === "both") ? segment.targetText : "";
-    const sourceText =
-      segment && (subMode === "source" || subMode === "both") ? segment.sourceText : "";
+    const targetText = segment && (subMode === "target" || subMode === "both")
+      ? normalizeArabicFathatayn(segment.targetText)
+      : "";
+    const sourceText = segment && (subMode === "source" || subMode === "both")
+      ? normalizeArabicFathatayn(segment.sourceText)
+      : "";
     targetLine.textContent = targetText;
     sourceLine.textContent = sourceText;
     targetLine.hidden = !targetText;
@@ -4565,7 +4601,11 @@
       });
       if (loadRequest !== captionGenerationRequest || getVideoIdFromUrl() !== videoId) return;
       if (cached?.ok && cached.found && isStoredSrt(cached.cues)) {
-        cues = cached.cues;
+        cues = cached.cues.map(cue => ({
+          ...cue,
+          sourceText: normalizeArabicFathatayn(cue.sourceText),
+          targetText: normalizeArabicFathatayn(cue.targetText)
+        }));
         videoMetadata = {
           title: typeof cached.metadata?.title === "string" ? cached.metadata.title : "",
           channel: typeof cached.metadata?.channel === "string" ? cached.metadata.channel : ""

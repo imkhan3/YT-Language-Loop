@@ -363,7 +363,7 @@ function createHarness(options = {}) {
         reloadGeneratedCaptions,
         reloadCaptionsForCurrentVideo,
         parseSrt, parseSubtitles, segmentRawEvents, renderCustomSubtitle,
-        stripNonSpeechAnnotations,
+        stripNonSpeechAnnotations, cleanCaptionText, cueTargetText, makeDubCueKey,
         ensureHudMounted, attachVideoListeners, applyPassSettings,
         statusText() { return hud.statusText?.textContent; },
         setBothSubtitles() { settings.playbacks[0].subtitles = "both"; },
@@ -2319,4 +2319,76 @@ test("stripNonSpeechAnnotations removes bracket tags, notes, and sound descripti
   assert.equal(h.hooks.stripNonSpeechAnnotations("(The Act Man) spoke"), "(The Act Man) spoke");
   assert.equal(h.hooks.stripNonSpeechAnnotations("text (cheering) more"), "text more");
   assert.equal(h.hooks.stripNonSpeechAnnotations("test\n(laughter)\nmore"), "test more");
+});
+
+test("caption filler removal respects language, words, and measurement units", () => {
+  const { hooks } = createHarness();
+  for (const [text, lang, expected] of [
+    ["Um, I think, uh, so", "en", "I think, so"],
+    ["Hmm.", "en", ""],
+    ["Er, well", "en", "well"],
+    ["I am in the ER.", "en", "I am in the ER."],
+    ["5 mm hum uh-oh", "en", "5 mm hum uh-oh"],
+    ["um er", "pt", "um er"],
+    ["um er", "de", "um er"],
+    ["أصبحت أمّاً ممّا إمّا 5 مم", "ar", "أصبحت أمًّا ممّا إمّا 5 مم"]
+  ]) {
+    assert.equal(hooks.stripNonSpeechAnnotations(text, lang), expected);
+  }
+});
+
+test("SRT parsing and video cache loading normalize Arabic orthography", async () => {
+  const h = createHarness();
+  const srt = "1\n00:00:00,000 --> 00:00:01,000\nHello\nشكراً\n";
+  assert.equal(h.hooks.parseSrt(srt)[0].targetText, "شكرًا");
+  h.setCachedVideo({ ok: true, found: true, cues: [
+    { start: 0, end: 1, sourceText: "شكراً", targetText: "حقّاً" }
+  ] });
+  await h.hooks.initForCurrentVideo();
+  assert.equal(h.hooks.currentCues()[0].sourceText, "شكرًا");
+  assert.equal(h.hooks.currentCues()[0].targetText, "حقًّا");
+});
+
+test("subtitle overlay normalizes legacy Arabic cue text", () => {
+  const h = createHarness();
+  h.hooks.seed("video1", [{ start: 0, end: 2, sourceText: "شكراً", targetText: "حقّاً" }]);
+  const overlay = {}, source = {}, target = {};
+  h.hooks.setOverlay(overlay, source, target);
+  h.hooks.renderCustomSubtitle();
+  assert.equal(source.textContent, "شكرًا");
+  assert.equal(target.textContent, "حقًّا");
+});
+
+test("translation queue ignores filler-only cues and cleans retained source and context", async () => {
+  const h = createHarness();
+  let request;
+  h.setTranslate(async message => {
+    request = message;
+    return { ok: true, translations: { 1: "مرحبًا" } };
+  });
+  h.hooks.seed("video1", [
+    { start: 0, end: 1, sourceText: "Hmm.", targetText: "" },
+    { start: 1, end: 2, sourceText: "Um, hello", targetText: "" }
+  ]);
+  h.hooks.enableTranslation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(request.items.length, 1);
+  assert.equal(request.items[0].index, 1);
+  assert.equal(request.items[0].text, "hello");
+  assert.deepEqual(plain(request.items[0].prevContext), []);
+});
+
+test("source caption and dub key normalization removes only language-safe filler tokens", () => {
+  const h = createHarness();
+  assert.equal(h.hooks.cleanCaptionText("Um, hello, hmm!", "en"), "hello!");
+  assert.equal(h.hooks.cleanCaptionText("um er 5 mm ER hum", "fr"), "um er 5 mm ER hum");
+  assert.equal(h.hooks.cleanCaptionText("شكراً همم هم أم أمم ممّا إمّا", "ar"),
+    "شكرًا هم أم أمم ممّا إمّا");
+  assert.equal(h.hooks.cueTargetText({ targetText: "شكراً همم هم أم أمم ممّا إمّا" }),
+    "شكرًا هم أم أمم ممّا إمّا");
+  const cue = { start: 0 };
+  assert.equal(
+    h.hooks.makeDubCueKey(cue, 0, "شكراً um"),
+    h.hooks.makeDubCueKey(cue, 0, "شكرًا")
+  );
 });

@@ -63,7 +63,7 @@ function createHarness(fetch, model = "test-model", extraSettings = {}, timerOpt
     }
   };
   const source = fs.readFileSync(path.join(__dirname, "..", "background.js"), "utf8") +
-    "\nglobalThis.testHooks = { createTranslationCacheKey, createCacheKey, getVoiceLocale, getTestPhraseForVoice, textToInnerSsml, textToSsml, itemsToBatchSsml, requestGeminiTranslation, requestGeminiBatchTranslation, getModelFallbackChain };";
+    "\nglobalThis.testHooks = { createTranslationCacheKey, createCacheKey, getVoiceLocale, getTestPhraseForVoice, textToInnerSsml, textToSsml, itemsToBatchSsml, requestGeminiTranslation, requestGeminiBatchTranslation, getModelFallbackChain, cleanText, cleanTranslationText, normalizeArabicFathatayn, stripFillerSounds };";
   vm.runInNewContext(source, context);
   return { message: (message, sender) => listener(message, sender), hooks: context.testHooks,
     translations, audio, calls, delays, openedTabs };
@@ -483,6 +483,79 @@ test("phrase SSML keeps subtle pauses inside items and batch separators between 
   assert.equal(hooks.textToSsml([{ text: "[music]", breakBeforeMs: 0 }], voice), "");
 });
 
+test("Arabic fathatayn and language-safe filler cleanup are shared by TTS text and cache keys", async () => {
+  const { hooks } = createHarness(() => { throw new Error("Unexpected network request"); });
+  assert.equal(hooks.normalizeArabicFathatayn("شكراً"), "شكرًا");
+  assert.equal(hooks.cleanText("شكراً، um، همم، مرحباً", "ar-SA-HamedNeural"), "شكرًا، مرحبًا");
+  assert.equal(hooks.cleanText("هم أم أمم ممّا إمّا 5 mm ER hum", "en-US-AndrewNeural"),
+    "هم أم أمم ممّا إمّا 5 mm ER hum");
+  assert.equal(hooks.cleanText("um er", "fr-FR-DeniseNeural"), "um er");
+  assert.equal(hooks.cleanTranslationText("شكراً همّاً أمّاً ممم", "ar"), "شكرًا أمًّا");
+  assert.equal(
+    await hooks.createCacheKey("ar-SA-HamedNeural", "شكراً um"),
+    await hooks.createCacheKey("ar-SA-HamedNeural", "شكرًا")
+  );
+});
+
+test("Arabic SSML normalizes fathatayn without changing real words or measurements", () => {
+  const { hooks } = createHarness(() => { throw new Error("Unexpected network request"); });
+  const voice = "ar-SA-HamedNeural";
+  for (const [input, expected] of [
+    ["حقّاً شكرَاً هدىً جزءاً خطأً", "حقًّا شكرًا هدًى جزءًا خطأً"],
+    ["همم، أهلاً", "أهلًا"],
+    ["هممم ممم ممًا أهلاً", "أهلًا"],
+    ["الأمم المتحدة هم يذهبون أصبحت أمّاً ممّا إمّا 5 مم",
+      "الأمم المتحدة هم يذهبون أصبحت أمًّا ممّا إمّا 5 مم"]
+  ]) {
+    assert.equal(hooks.textToInnerSsml(input, voice), expected);
+    assert.ok(hooks.textToSsml(input, voice).includes(expected));
+  }
+});
+
+test("single translation responses and stored cache values use normalized Arabic text", async () => {
+  const prompts = [];
+  const h = createHarness((_url, options) => {
+    prompts.push(JSON.parse(options.body).contents[0].parts[0].text);
+    return Promise.resolve(geminiResponse("شكراً همّاً ممم"));
+  });
+  const result = await h.message({
+    type: "YTLL_TRANSLATE", text: "um hello", sourceLang: "en", targetLang: "ar"
+  });
+  assert.equal(result.translatedText, "شكرًا");
+  assert.match(prompts[0], /Omit spoken hesitation fillers/);
+  assert.match(prompts[0], /شكرًا, not شكراً/);
+  const key = await h.hooks.createTranslationCacheKey("hello", "en", "ar", []);
+  assert.equal(h.translations.get(key).translatedText, "شكرًا");
+  h.translations.set(key, { key, translatedText: "همم، أهلاً" });
+  assert.equal((await h.message({ type: "YTLL_TRANSLATE", text: "hello" })).translatedText, "أهلًا");
+});
+
+test("batch prompts omit fillers and normalize fresh, fallback, and cached translations", async () => {
+  const prompts = [];
+  const h = createHarness((_url, options) => {
+    const body = JSON.parse(options.body);
+    prompts.push(body.contents[0].parts[0].text);
+    return Promise.resolve(geminiResponse(body.generationConfig.responseMimeType
+      ? '[{"id":0,"translation":"همم، أهلاً"}]' : "حقّاً"));
+  });
+  const cachedKey = await h.hooks.createTranslationCacheKey("cached", "en", "ar", []);
+  h.translations.set(cachedKey, { key: cachedKey, translatedText: "شكراً هممم" });
+  const result = await h.message({
+    type: "YTLL_TRANSLATE_BATCH",
+    items: [{ index: 0, text: "cached" }, { index: 1, text: "Um, first" }, { index: 2, text: "second" }]
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(result.translations)), { 0: "شكرًا", 1: "أهلًا", 2: "حقًّا" });
+  for (const prompt of prompts) {
+    assert.match(prompt, /Omit spoken hesitation fillers/);
+    assert.match(prompt, /شكرًا, not شكراً/);
+  }
+  assert.match(prompts[0], /"text":"first"/);
+  const firstKey = await h.hooks.createTranslationCacheKey("first", "en", "ar", []);
+  const secondKey = await h.hooks.createTranslationCacheKey("second", "en", "ar", []);
+  assert.equal(h.translations.get(firstKey).translatedText, "أهلًا");
+  assert.equal(h.translations.get(secondKey).translatedText, "حقًّا");
+});
+
 test("only non-English multilingual voices wrap Latin runs", () => {
   const { hooks } = createHarness(() => { throw new Error("Unexpected network request"); });
   assert.equal(hooks.textToInnerSsml("Hello world", "en-US-AndrewMultilingualNeural"), "Hello world");
@@ -498,7 +571,7 @@ test("TTS test sends a phrase appropriate to the voice", async () => {
   });
   for (const [voice, phrase] of [
     ["en-US-AndrewNeural", "Hello, this is a test of the English dubbing voice."],
-    ["ar-SA-HamedNeural", "مرحباً بكم، هذا اختبار للصوت العربي الفصيح."],
+    ["ar-SA-HamedNeural", "مرحبًا بكم، هذا اختبار للصوت العربي الفصيح."],
     ["fr-FR-DeniseNeural", "Hello, this is a test of the dubbing voice."]
   ]) {
     const result = await h.message({
